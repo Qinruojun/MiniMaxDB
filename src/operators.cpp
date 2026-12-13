@@ -1,0 +1,120 @@
+#include "operators.h"
+
+#include <algorithm>
+
+namespace minimax {
+namespace {
+class TableScan final : public Operator {
+public:
+    explicit TableScan(Cursor cursor) : cursor_(std::move(cursor)) {}
+    bool next(Row& row) override { return cursor_.next(row); }
+private:
+    Cursor cursor_;
+};
+
+class Filter final : public Operator {
+public:
+    Filter(Plan source, Predicate test) : source_(std::move(source)), test_(std::move(test)) {}
+    bool next(Row& row) override {
+        while (source_->next(row))
+            if (test_(row)) return true;
+        return false;
+    }
+private:
+    Plan source_;
+    Predicate test_;
+};
+
+class Project final : public Operator {
+public:
+    Project(Plan source, std::vector<size_t> indexes)
+        : source_(std::move(source)), indexes_(std::move(indexes)) {}
+    bool next(Row& row) override {
+        Row input;
+        if (!source_->next(input)) return false;
+        row.clear();
+        for (auto index : indexes_) row.push_back(input.at(index));
+        return true;
+    }
+private:
+    Plan source_;
+    std::vector<size_t> indexes_;
+};
+
+std::vector<Row> collect(Plan source) {
+    std::vector<Row> rows;
+    Row row;
+    while (source->next(row)) rows.push_back(std::move(row));
+    return rows;
+}
+
+class NestedLoopJoin final : public Operator {
+public:
+    NestedLoopJoin(Plan left, Plan right, Predicate condition)
+        : left_(std::move(left)), right_(collect(std::move(right))),
+          condition_(std::move(condition)), pos_(right_.size()) {}
+
+    bool next(Row& row) override {
+        if (right_.empty()) return false;
+        for (;;) {
+            // 输出一个匹配后保留右表位置，下次继续查找同一左行的其他匹配。
+            if (pos_ == right_.size()) {
+                if (!left_->next(current_)) return false;
+                pos_ = 0;
+            }
+            const auto& other = right_[pos_++];
+            row = current_;
+            row.insert(row.end(), other.begin(), other.end());
+            if (condition_(row)) return true;
+        }
+    }
+private:
+    Plan left_;
+    std::vector<Row> right_;
+    Predicate condition_;
+    Row current_;
+    size_t pos_;
+};
+
+class Sort final : public Operator {
+public:
+    Sort(Plan source, const std::vector<SortKey>& keys) : rows_(collect(std::move(source))) {
+        std::stable_sort(rows_.begin(), rows_.end(), [&](const Row& a, const Row& b) {
+            for (auto [index, descending] : keys) {
+                if (a.at(index) != b.at(index))
+                    return descending ? a[index] > b[index] : a[index] < b[index];
+            }
+            return false;
+        });
+    }
+    bool next(Row& row) override {
+        if (pos_ == rows_.size()) return false;
+        row = std::move(rows_[pos_++]);
+        return true;
+    }
+private:
+    std::vector<Row> rows_;
+    size_t pos_ = 0;
+};
+}  // namespace
+
+Plan table_scan(Cursor cursor) {
+    return std::make_unique<TableScan>(std::move(cursor));
+}
+
+Plan filter(Plan source, Predicate predicate) {
+    return std::make_unique<Filter>(std::move(source), std::move(predicate));
+}
+
+Plan project(Plan source, std::vector<size_t> indexes) {
+    return std::make_unique<Project>(std::move(source), std::move(indexes));
+}
+
+Plan nested_loop_join(Plan left, Plan right, Predicate condition) {
+    return std::make_unique<NestedLoopJoin>(std::move(left), std::move(right), std::move(condition));
+}
+
+Plan sort_rows(Plan source, std::vector<SortKey> keys) {
+    return std::make_unique<Sort>(std::move(source), keys);
+}
+}  // namespace minimax
