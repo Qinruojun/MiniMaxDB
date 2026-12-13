@@ -1,6 +1,7 @@
 #include "operators.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace minimax {
 namespace {
@@ -76,6 +77,40 @@ private:
     size_t pos_;
 };
 
+class HashJoin final : public Operator {
+public:
+    HashJoin(Plan left, Plan right, size_t left_key, size_t right_key, Predicate condition)
+        : left_(std::move(left)), key_(left_key), condition_(std::move(condition)) {
+        Row row;
+        while (right->next(row)) buckets_[row.at(right_key)].push_back(std::move(row));
+    }
+
+    bool next(Row& row) override {
+        for (;;) {
+            // 一个桶保存同键的所有右行，输出后从当前桶的下一个位置继续。
+            while (bucket_ && pos_ < bucket_->size()) {
+                const auto& match = bucket_->at(pos_++);
+                row = current_;
+                row.insert(row.end(), match.begin(), match.end());
+                if (condition_(row)) return true;
+            }
+            if (!left_->next(current_)) return false;
+            const auto it = buckets_.find(current_.at(key_));
+            bucket_ = it == buckets_.end() ? nullptr : &it->second;
+            pos_ = 0;
+        }
+    }
+
+private:
+    Plan left_;
+    size_t key_;
+    Predicate condition_;
+    std::unordered_map<Value, std::vector<Row>> buckets_;
+    const std::vector<Row>* bucket_ = nullptr;
+    size_t pos_ = 0;
+    Row current_;
+};
+
 class Sort final : public Operator {
 public:
     Sort(Plan source, const std::vector<SortKey>& keys) : rows_(collect(std::move(source))) {
@@ -112,6 +147,11 @@ Plan project(Plan source, std::vector<size_t> indexes) {
 
 Plan nested_loop_join(Plan left, Plan right, Predicate condition) {
     return std::make_unique<NestedLoopJoin>(std::move(left), std::move(right), std::move(condition));
+}
+
+Plan hash_join(Plan left, Plan right, size_t left_key, size_t right_key, Predicate condition) {
+    return std::make_unique<HashJoin>(std::move(left), std::move(right), left_key, right_key,
+                                      std::move(condition));
 }
 
 Plan sort_rows(Plan source, std::vector<SortKey> keys) {

@@ -1,10 +1,10 @@
 #include "engine.h"
-#include "operators.h"
+#include "planner.h"
 
 #include <SQLParser.h>
 #include <util/sqlhelper.h>
 #include <iostream>
-#include <optional>
+#include <map>
 #include <stdexcept>
 
 namespace minimax {
@@ -23,20 +23,13 @@ hsql::SQLParserResult parse(const std::string& sql) {
     return result;
 }
 
-Value literal(const hsql::Expr& expr) {
-    if (expr.type == hsql::kExprLiteralString) return std::string(expr.name);
-    const bool negative = expr.type == hsql::kExprOperator && expr.opType == hsql::kOpUnaryMinus;
-    const auto& number = negative ? *expr.expr : expr;
-    if (number.type != hsql::kExprLiteralInt || number.isBoolLiteral)
-        throw Error("expected an integer or string literal");
-    if (number.ival < INT32_MIN || number.ival > int64_t(INT32_MAX) + negative)
-        throw Error("INT out of range");
-    const auto value = negative ? -number.ival : number.ival;
-    if (value > INT32_MAX) throw Error("INT out of range");
-    return static_cast<int32_t>(value);
-}
-
-Result create_table(const Storage& storage, const hsql::CreateStatement& stmt) {
+Result execute_create(const Storage& storage, const hsql::CreateStatement& stmt) {
+    if (stmt.type == hsql::kCreateIndex) {
+        if (!stmt.indexName || stmt.ifNotExists || !stmt.indexColumns || stmt.indexColumns->size() != 1)
+            throw Error("expected CREATE INDEX name ON table (integer_column)");
+        storage.create_index(stmt.tableName, stmt.indexName, stmt.indexColumns->front());
+        return {{}, {}, "CREATE INDEX"};
+    }
     if (stmt.type != hsql::kCreateTable || stmt.schema || stmt.select || !stmt.columns ||
         stmt.ifNotExists || (stmt.tableConstraints && !stmt.tableConstraints->empty()))
         throw Error("expected CREATE TABLE name (columns) without table constraints");
@@ -63,75 +56,42 @@ Result insert_row(const Storage& storage, const hsql::InsertStatement& stmt) {
     return {{}, {}, "INSERT 1"};
 }
 
-struct Field {
-    std::string table;
-    Column column;
-};
-using Fields = std::vector<Field>;
-
-// 绑定阶段将列名解析为行内下标。空表上的错误查询也会被拒绝。
-size_t resolve(const Fields& fields, const hsql::Expr& expr) {
-    if (expr.type != hsql::kExprColumnRef) throw Error("expected column reference");
-    const auto name = identifier(expr.name);
-    const auto table = expr.table ? identifier(expr.table) : "";
-    std::optional<size_t> found;
-    for (size_t i = 0; i < fields.size(); ++i) {
-        if (!table.empty() && table != fields[i].table) continue;
-        if (name != fields[i].column.name) continue;
-        if (found) throw Error("ambiguous column: " + name);
-        found = i;
-    }
-    if (!found) throw Error("unknown column: " + (table.empty() ? name : table + "." + name));
-    return *found;
+Fields table_fields(const Storage& storage, const std::string& table) {
+    Fields fields;
+    for (const auto& col : storage.describe(table)) fields.push_back({identifier(table), col});
+    return fields;
 }
 
-struct Operand {
-    std::optional<size_t> index;
-    Value constant;
-    bool is_int;
-    const Value& get(const Row& row) const { return index ? row.at(*index) : constant; }
-};
-
-Operand bind_operand(const Fields& fields, const hsql::Expr& expr) {
-    if (expr.type == hsql::kExprColumnRef) {
-        auto index = resolve(fields, expr);
-        return {index, {}, fields[index].column.is_int()};
-    }
-    auto value = literal(expr);
-    return {std::nullopt, value, std::holds_alternative<int32_t>(value)};
+Predicate match_rows(const Fields& fields, const hsql::Expr* where) {
+    if (where) return bind_predicate(fields, *where);
+    return [](const Row&) { return true; };
 }
 
-Predicate bind_predicate(const Fields& fields, const hsql::Expr& expr) {
-    using namespace hsql;
-    if (expr.type != kExprOperator || !expr.expr) throw Error("expected a predicate");
-    const auto op = expr.opType;
-    if (op == kOpNot) {
-        auto child = bind_predicate(fields, *expr.expr);
-        return [child](const Row& row) { return !child(row); };
+Result update_rows(const Storage& storage, const hsql::UpdateStatement& stmt) {
+    if (stmt.table->schema) throw Error("schema names unsupported");
+    const auto table = identifier(stmt.table->name);
+    auto fields = table_fields(storage, table);
+    std::map<size_t, std::function<Value(const Row&)>> assignments;
+    for (const auto* clause : *stmt.updates) {
+        const auto name = identifier(clause->column);
+        size_t i = 0;
+        while (i < fields.size() && fields[i].column.name != name) ++i;
+        if (i == fields.size()) throw Error("unknown column: " + name);
+        if (assignments.count(i)) throw Error("duplicate assignment: " + name);
+        assignments[i] = assignment(fields, *clause->value, fields[i].column);
     }
-    if (!expr.expr2) throw Error("expected a binary predicate");
-    if (op == kOpAnd || op == kOpOr) {
-        auto left = bind_predicate(fields, *expr.expr);
-        auto right = bind_predicate(fields, *expr.expr2);
-        return [left, right, op](const Row& row) {
-            return op == kOpAnd ? left(row) && right(row) : left(row) || right(row);
-        };
-    }
-    auto left = bind_operand(fields, *expr.expr);
-    auto right = bind_operand(fields, *expr.expr2);
-    if (left.is_int != right.is_int) throw Error("comparison type mismatch");
-    using Compare = bool (*)(const Value&, const Value&);
-    Compare compare;
-    switch (op) {
-        case kOpEquals: compare = [](const Value& a, const Value& b) { return a == b; }; break;
-        case kOpNotEquals: compare = [](const Value& a, const Value& b) { return a != b; }; break;
-        case kOpLess: compare = [](const Value& a, const Value& b) { return a < b; }; break;
-        case kOpLessEq: compare = [](const Value& a, const Value& b) { return a <= b; }; break;
-        case kOpGreater: compare = [](const Value& a, const Value& b) { return a > b; }; break;
-        case kOpGreaterEq: compare = [](const Value& a, const Value& b) { return a >= b; }; break;
-        default: throw Error("unsupported comparison operator");
-    }
-    return [left, right, compare](const Row& row) { return compare(left.get(row), right.get(row)); };
+    auto changed = storage.rewrite(table, match_rows(fields, stmt.where), [&](Row& row) {
+        const Row old = row;  // 所有赋值读取同一份旧行，支持 SET a=b, b=a。
+        for (const auto& [index, evaluate] : assignments) row[index] = evaluate(old);
+    });
+    return {{}, {}, "UPDATE " + std::to_string(changed)};
+}
+
+Result delete_rows(const Storage& storage, const hsql::DeleteStatement& stmt) {
+    if (stmt.schema) throw Error("schema names unsupported");
+    auto fields = table_fields(storage, stmt.tableName);
+    auto changed = storage.rewrite(stmt.tableName, match_rows(fields, stmt.expr), {});
+    return {{}, {}, "DELETE " + std::to_string(changed)};
 }
 
 void bind_table(const Storage& storage, const hsql::TableRef& ref, Fields& fields) {
@@ -166,7 +126,7 @@ std::vector<size_t> bind_projection(const Fields& fields, const hsql::SelectStat
     return indexes;
 }
 
-Result query(const Storage& storage, const hsql::SelectStatement& stmt) {
+Result query(const Storage& storage, const hsql::SelectStatement& stmt, bool optimize) {
     if (!stmt.fromTable || stmt.selectDistinct || stmt.groupBy || stmt.setOperations ||
         stmt.withDescriptions || stmt.limit || stmt.lockings)
         throw Error("expected SELECT columns FROM table [JOIN ... ON ...] [WHERE ...] [ORDER BY ...]");
@@ -175,15 +135,12 @@ Result query(const Storage& storage, const hsql::SelectStatement& stmt) {
     const auto* join = stmt.fromTable->join;
     const auto* left = join ? join->left : stmt.fromTable;
     bind_table(storage, *left, fields);
-    Predicate condition;
+    const size_t split = fields.size();
     if (join) {
         if (join->type != hsql::kJoinInner || !join->condition || join->namedColumns ||
             stmt.fromTable->alias) throw Error("only INNER JOIN ... ON is supported");
         bind_table(storage, *join->right, fields);
-        condition = bind_predicate(fields, *join->condition);
     }
-    Predicate where;
-    if (stmt.whereClause) where = bind_predicate(fields, *stmt.whereClause);
     Result result;
     auto indexes = bind_projection(fields, stmt, result.columns);
     std::vector<SortKey> keys;
@@ -194,27 +151,28 @@ Result query(const Storage& storage, const hsql::SelectStatement& stmt) {
         }
     }
 
-    Plan plan = table_scan(storage.scan(left->name));
-    if (join) {
-        auto right = table_scan(storage.scan(join->right->name));
-        plan = nested_loop_join(std::move(plan), std::move(right), std::move(condition));
+    Plan plan = plan_sources(storage, stmt, fields, split, optimize, result.plan);
+    // 排序键可以是未出现在投影列表中的列。
+    if (!keys.empty()) {
+        plan = sort_rows(std::move(plan), std::move(keys));
+        result.plan += " -> Sort";
     }
-    if (where) plan = filter(std::move(plan), std::move(where));
-    // 先排序再投影，允许 SELECT name FROM student ORDER BY score。
-    if (!keys.empty()) plan = sort_rows(std::move(plan), std::move(keys));
     plan = project(std::move(plan), std::move(indexes));
+    result.plan += " -> Project";
     Row row;
     while (plan->next(row)) result.rows.push_back(std::move(row));
     return result;
 }
 
-Result execute_one(const Storage& storage, const hsql::SQLStatement& stmt) {
+Result execute_one(const Storage& storage, const hsql::SQLStatement& stmt, bool optimize) {
     if (stmt.hints) throw Error("SQL hints unsupported");
     switch (stmt.type()) {
-        case hsql::kStmtCreate: return create_table(storage, static_cast<const hsql::CreateStatement&>(stmt));
+        case hsql::kStmtCreate: return execute_create(storage, static_cast<const hsql::CreateStatement&>(stmt));
         case hsql::kStmtInsert: return insert_row(storage, static_cast<const hsql::InsertStatement&>(stmt));
-        case hsql::kStmtSelect: return query(storage, static_cast<const hsql::SelectStatement&>(stmt));
-        default: throw Error("supported statements: CREATE TABLE, INSERT VALUES, SELECT");
+        case hsql::kStmtSelect: return query(storage, static_cast<const hsql::SelectStatement&>(stmt), optimize);
+        case hsql::kStmtUpdate: return update_rows(storage, static_cast<const hsql::UpdateStatement&>(stmt));
+        case hsql::kStmtDelete: return delete_rows(storage, static_cast<const hsql::DeleteStatement&>(stmt));
+        default: throw Error("supported statements: CREATE TABLE/INDEX, INSERT VALUES, UPDATE, DELETE, SELECT");
     }
 }
 }  // namespace
@@ -222,7 +180,7 @@ Result execute_one(const Storage& storage, const hsql::SQLStatement& stmt) {
 std::vector<Result> Engine::execute(const std::string& sql) const {
     auto ast = parse(sql);
     std::vector<Result> results;
-    for (auto* stmt : ast.getStatements()) results.push_back(execute_one(storage_, *stmt));
+    for (auto* stmt : ast.getStatements()) results.push_back(execute_one(storage_, *stmt, optimize_));
     return results;
 }
 
@@ -231,13 +189,30 @@ void print_ast(const std::string& sql) {
     for (auto* stmt : ast.getStatements()) {
         if (stmt->type() == hsql::kStmtCreate) {
             const auto& create = static_cast<const hsql::CreateStatement&>(*stmt);
+            if (create.type == hsql::kCreateIndex) {
+                std::cout << "CreateIndex\n\t" << create.tableName << '\n';
+                for (const auto* name : *create.indexColumns) std::cout << "\t\t" << name << '\n';
+                continue;
+            }
             if (!create.columns) throw Error("expected a table with column definitions");
             std::cout << "CreateStatement\n\t" << create.tableName << '\n';
             for (const auto* col : *create.columns)
                 std::cout << "\t\t" << col->name << " " << col->type << '\n';
         } else if (stmt->type() == hsql::kStmtInsert || stmt->type() == hsql::kStmtSelect) {
             hsql::printStatementInfo(stmt);
-        } else throw Error("AST display supports CREATE TABLE, INSERT and SELECT");
+        } else if (stmt->type() == hsql::kStmtUpdate) {
+            const auto& update = static_cast<const hsql::UpdateStatement&>(*stmt);
+            std::cout << "UpdateStatement\n\t" << update.table->name << '\n';
+            for (auto* clause : *update.updates) {
+                std::cout << "\tSET " << clause->column << '\n';
+                hsql::printExpression(clause->value, 2);
+            }
+            if (update.where) hsql::printExpression(update.where, 1);
+        } else if (stmt->type() == hsql::kStmtDelete) {
+            const auto& del = static_cast<const hsql::DeleteStatement&>(*stmt);
+            std::cout << "DeleteStatement\n\t" << del.tableName << '\n';
+            if (del.expr) hsql::printExpression(del.expr, 1);
+        } else throw Error("unsupported AST display");
     }
 }
 }  // namespace minimax

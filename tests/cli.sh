@@ -38,3 +38,12 @@ if "$binary" --db "$db" -c "SELECT missing FROM student" 2> "$db/error.txt"; the
     exit 1
 fi
 grep -q 'unknown column' "$db/error.txt"
+
+"$binary" --db "$db" < "$examples/changes.sql"
+"$binary" --db "$db" --plan --stats --pages 2 < "$examples/trace.sql" > "$db/optimized"
+"$binary" --db "$db" --plan --no-opt < "$examples/trace.sql" > "$db/baseline"
+grep -q 'IndexScan.*Filter.*HashJoin' "$db/optimized"
+grep -q 'BufferPool hits=' "$db/optimized"
+grep -q 'NestedLoopJoin' "$db/baseline"
+diff -u <(sed '/^Plan:/d; /^BufferPool /d' "$db/optimized") <(sed '/^Plan:/d' "$db/baseline")
+grep -q '^(2 rows)' "$db/optimized"

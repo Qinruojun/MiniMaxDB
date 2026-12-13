@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "record.h"
 
 #include <algorithm>
 #include <set>
@@ -7,83 +8,53 @@
 namespace minimax {
 namespace fs = std::filesystem;
 namespace {
-constexpr size_t header_size = 8;
 using Error = std::runtime_error;
 
-// 磁盘格式只使用显式小端整数，不依赖结构体对齐和主机字节序。
-uint32_t read_uint(const unsigned char* data, size_t bytes) {
-    uint32_t value = 0;
-    for (size_t i = 0; i < bytes; ++i)
-        value |= uint32_t(data[i]) << (8 * i);
-    return value;
-}
-
-void write_uint(unsigned char* data, uint32_t value, size_t bytes) {
-    for (size_t i = 0; i < bytes; ++i)
-        data[i] = static_cast<unsigned char>(value >> (8 * i));
-}
-
-size_t row_width(const Schema& schema) {
-    if (schema.empty()) throw Error("empty schema");
-    size_t width = 0;
-    for (const auto& col : schema) {
-        if (col.max_bytes > page_size || width + col.width() > page_size - header_size)
-            throw Error("row too wide for a page");
-        width += col.width();
+// 先写同目录临时文件，完整关闭后再切换文件名。
+struct Replacement {
+    fs::path target;
+    fs::path temp;
+    explicit Replacement(fs::path path) : target(std::move(path)), temp(target.string() + ".tmp") {}
+    ~Replacement() {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
     }
-    return width;
-}
-
-void read_page(std::istream& input, Page& page) {
-    if (!input.read(reinterpret_cast<char*>(page.data()), page.size()))
-        throw Error("incomplete page or read failure");
-}
-
-void write_page(std::ostream& output, const Page& page) {
-    output.write(reinterpret_cast<const char*>(page.data()), page.size());
-    if (!output.flush()) throw Error("page write failed");
-}
-
-size_t row_count(const Page& page, size_t width) {
-    const size_t count = read_uint(page.data() + 4, 4);
-    if (!std::equal(page.begin(), page.begin() + 4, "DATA") ||
-        count > (page_size - header_size) / width)
-        throw Error("invalid data page");
-    return count;
-}
-
-void encode(const Schema& schema, const Row& row, unsigned char* dest) {
-    if (row.size() != schema.size()) throw Error("wrong number of values");
-    for (size_t i = 0; i < row.size(); ++i) {
-        const auto& col = schema[i];
-        if (col.is_int() != std::holds_alternative<int32_t>(row[i]))
-            throw Error("type mismatch for " + col.name);
-        if (col.is_int()) {
-            write_uint(dest, static_cast<uint32_t>(std::get<int32_t>(row[i])), 4);
-        } else {
-            const auto& str = std::get<std::string>(row[i]);
-            if (str.size() > col.max_bytes) throw Error("string too long for " + col.name);
-            write_uint(dest, str.size(), 2);
-            std::copy(str.begin(), str.end(), dest + 2);
-        }
-        dest += col.width();
+    void publish(BufferPool& pool) const {
+        pool.invalidate(target);
+        fs::rename(temp, target);
     }
+};
+
+void finish(std::ofstream& output) {
+    output.close();
+    if (!output) throw Error("cannot close table file");
 }
 
-Row decode(const Schema& schema, const unsigned char* data) {
-    Row row;
-    for (const auto& col : schema) {
-        if (col.is_int()) {
-            const int64_t bits = read_uint(data, 4);
-            row.emplace_back(static_cast<int32_t>(bits > INT32_MAX ? bits - (1LL << 32) : bits));
-        } else {
-            const size_t size = read_uint(data, 2);
-            if (size > col.max_bytes) throw Error("invalid string length in record");
-            row.emplace_back(std::string(reinterpret_cast<const char*>(data + 2), size));
-        }
-        data += col.width();
+fs::path index_path(const fs::path& table, const IndexDef& def) {
+    return table.string() + "." + def.name + ".idx";
+}
+
+Page header(const TableInfo& info) {
+    record::max_width(info.schema);
+    Page page{'M','M','D','2'};
+    write_uint(page.data() + 4, info.schema.size(), 4);
+    size_t pos = 8;
+    auto put = [&](const std::string& name, size_t value) {
+        if (pos + 3 + name.size() > page_size) throw Error("schema too large");
+        page[pos++] = name.size();
+        write_uint(page.data() + pos, value, 2);
+        pos += 2;
+        std::copy(name.begin(), name.end(), page.begin() + pos);
+        pos += name.size();
+    };
+    std::set<std::string> seen;
+    for (const auto& col : info.schema) {
+        const auto name = identifier(col.name);
+        if (!seen.insert(name).second) throw Error("duplicate column: " + name);
+        put(name, col.max_bytes);
     }
-    return row;
+    for (const auto& index : info.indexes) put(index.name, index.column);
+    return page;
 }
 }  // namespace
 
@@ -98,7 +69,8 @@ std::string identifier(std::string name) {
     return name;
 }
 
-Storage::Storage(fs::path directory) : directory_(std::move(directory)) {
+Storage::Storage(fs::path directory, size_t capacity)
+    : directory_(std::move(directory)), pool_(std::make_shared<BufferPool>(capacity)) {
     fs::create_directories(directory_);
 }
 
@@ -109,105 +81,174 @@ fs::path Storage::path_for(const std::string& table) const {
 void Storage::create(std::string table, Schema schema) const {
     const auto path = path_for(table);
     if (fs::exists(path)) throw Error("table already exists: " + table);
-    row_width(schema);
-    Page page{'M', 'M', 'D', '1'};
-    write_uint(page.data() + 4, schema.size(), 4);
-    size_t offset = header_size;
-    std::set<std::string> seen;
-    for (auto& col : schema) {
-        col.name = identifier(col.name);
-        if (!seen.insert(col.name).second) throw Error("duplicate column: " + col.name);
-        if (offset + 3 + col.name.size() > page_size) throw Error("schema too large");
-        page[offset++] = static_cast<unsigned char>(col.name.size());
-        write_uint(page.data() + offset, col.max_bytes, 2);
-        offset += 2;
-        std::copy(col.name.begin(), col.name.end(), page.begin() + offset);
-        offset += col.name.size();
-    }
-
-    const auto temp = path.string() + ".tmp";
-    std::ofstream file(temp, std::ios::binary);
-    write_page(file, page);
-    file.close();
-    if (!file) throw Error("cannot close table file");
-    fs::rename(temp, path);
+    const Page page = header({std::move(schema), {}});
+    Replacement file(path);
+    std::ofstream output(file.temp, std::ios::binary);
+    write_page(output, page);
+    finish(output);
+    file.publish(*pool_);
 }
 
-Schema Storage::describe(const std::string& table) const {
+TableInfo Storage::info(const std::string& table) const {
     const auto path = path_for(table);
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw Error("cannot open table: " + table);
-    if (fs::file_size(path) % page_size) throw Error("incomplete page in " + table);
-    Page page;
-    read_page(file, page);
-    if (!std::equal(page.begin(), page.begin() + 4, "MMD1"))
+    if (!fs::exists(path)) throw Error("cannot open table: " + table);
+    const auto bytes = fs::file_size(path);
+    if (!bytes || bytes % page_size || bytes / page_size > UINT32_MAX)
+        throw Error("invalid table size or incomplete page in " + table);
+    const auto page = pool_->read(path, 0);
+    if (!std::equal(page.begin(), page.begin() + 3, "MMD") || (page[3] != '1' && page[3] != '2'))
         throw Error("unknown table format");
-    const size_t count = read_uint(page.data() + 4, 4);
-    size_t offset = header_size;
-    Schema schema;
+    size_t pos = 8;
+    auto get = [&]() {
+        if (pos + 3 > page_size) throw Error("invalid schema");
+        const size_t length = page[pos++];
+        const size_t value = read_uint(page.data() + pos, 2);
+        pos += 2;
+        if (pos + length > page_size) throw Error("invalid name length");
+        std::string name(page.begin() + pos, page.begin() + pos + length);
+        if (identifier(name) != name) throw Error("invalid name");
+        pos += length;
+        return std::make_pair(name, value);
+    };
+    TableInfo result;
     std::set<std::string> seen;
+    const size_t count = read_uint(page.data() + 4, 4);
     for (size_t i = 0; i < count; ++i) {
-        if (offset + 3 > page_size) throw Error("invalid schema");
-        const size_t length = page[offset++];
-        const size_t max_bytes = read_uint(page.data() + offset, 2);
-        offset += 2;
-        if (offset + length > page_size) throw Error("invalid column length");
-        std::string name(page.begin() + offset, page.begin() + offset + length);
-        if (identifier(name) != name || !seen.insert(name).second) throw Error("invalid column");
-        schema.push_back({name, max_bytes});
-        offset += length;
+        auto [name, width] = get();
+        if (!seen.insert(name).second) throw Error("duplicate column");
+        result.schema.push_back({name, width});
     }
-    row_width(schema);
-    return schema;
+    record::max_width(result.schema);
+    while (page[3] == '2' && pos < page_size && page[pos]) {
+        auto [name, column] = get();
+        if (column >= count || !result.schema[column].is_int()) throw Error("invalid index column");
+        result.indexes.push_back({name, column});
+    }
+    return result;
+}
+
+void Storage::invalidate_indexes(const std::string& table, const TableInfo& meta) const {
+    for (const auto& index : meta.indexes) {
+        const auto path = index_path(path_for(table), index);
+        pool_->invalidate(path);
+        fs::remove(path);
+    }
 }
 
 void Storage::insert(const std::string& table, const Row& row) const {
-    const auto schema = describe(table);
-    const size_t width = row_width(schema);
+    const auto meta = info(table);
     const auto path = path_for(table);
-    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
-    if (!file) throw Error("cannot write table: " + table);
-    auto offset = fs::file_size(path) - page_size;
-    Page page{};
-    size_t count = 0;
-    if (offset > 0) {
-        file.seekg(offset);
-        read_page(file, page);
-        count = row_count(page, width);
+    size_t number = fs::file_size(path) / page_size - 1;
+    Page page = number ? pool_->read(path, number) : record::empty_page();
+    if (!number) number = 1;
+    if (!record::append(page, meta.schema, row)) {
+        ++number;
+        page = record::empty_page();
+        if (!record::append(page, meta.schema, row)) throw Error("row too wide");
     }
-    // 第 0 页只存表结构。尾页满时从新页的第 0 个槽位开始写。
-    if (offset == 0 || count == (page_size - header_size) / width) {
-        offset += page_size;
-        page = Page{'D', 'A', 'T', 'A'};
-        count = 0;
+    invalidate_indexes(table, meta);
+    pool_->write(path, number, page);
+}
+
+size_t Storage::rewrite(const std::string& table, Predicate matches, Update update) const {
+    const auto meta = info(table);
+    auto cursor = scan(table);
+    Replacement file(path_for(table));
+    std::ofstream output(file.temp, std::ios::binary);
+    write_page(output, header(meta));
+    auto page = record::empty_page();
+    size_t changed = 0;
+    Row row;
+    while (cursor.next(row)) {
+        if (matches(row)) {
+            ++changed;
+            if (!update) continue;  // DELETE 跳过命中行，UPDATE 写回新值。
+            update(row);
+        }
+        if (!record::append(page, meta.schema, row)) {
+            write_page(output, page);
+            page = record::empty_page();
+            if (!record::append(page, meta.schema, row)) throw Error("row too wide");
+        }
     }
-    encode(schema, row, page.data() + header_size + count * width);
-    write_uint(page.data() + 4, count + 1, 4);
-    file.seekp(offset);
-    write_page(file, page);
+    if (!changed) return 0;
+    if (record::count(page, meta.schema)) write_page(output, page);
+    finish(output);
+    invalidate_indexes(table, meta);
+    file.publish(*pool_);
+    return changed;
+}
+
+void Storage::build_index(const std::string& table, const IndexDef& index) const {
+    auto cursor = scan(table);
+    std::vector<IndexEntry> entries;
+    Row row;
+    while (cursor.next(row))
+        entries.push_back({std::get<int32_t>(row.at(index.column)), cursor.position()});
+    Replacement file(index_path(path_for(table), index));
+    BPlusTree::build(file.temp, std::move(entries));
+    file.publish(*pool_);
+}
+
+void Storage::create_index(const std::string& table, std::string name, const std::string& column) const {
+    auto meta = info(table);
+    name = identifier(name);
+    const auto key = identifier(column);
+    size_t pos = 0;
+    while (pos < meta.schema.size() && meta.schema[pos].name != key) ++pos;
+    if (pos == meta.schema.size()) throw Error("unknown column: " + key);
+    if (!meta.schema[pos].is_int()) throw Error("index requires an INT column");
+    for (const auto& def : meta.indexes)
+        if (def.name == name || def.column == pos) throw Error("index already exists");
+    meta.indexes.push_back({name, pos});
+    const auto page = header(meta);
+    build_index(table, meta.indexes.back());
+    pool_->write(path_for(table), 0, page);
+}
+
+Cursor Storage::index_scan(const std::string& table, const IndexDef& index, KeyRange range) const {
+    const auto path = path_for(table);
+    const auto meta = info(table);
+    const auto declared = [&](const IndexDef& item) {
+        return item.name == index.name && item.column == index.column;
+    };
+    if (std::none_of(meta.indexes.begin(), meta.indexes.end(), declared))
+        throw Error("unknown index: " + index.name);
+    const auto file = index_path(path, index);
+    if (!fs::exists(file)) build_index(table, index);
+    auto ids = BPlusTree::search(*pool_, file, range);
+    return Cursor(path, meta.schema, pool_, std::move(ids));
 }
 
 Cursor Storage::scan(const std::string& table) const {
-    return Cursor(path_for(table), describe(table));
+    return Cursor(path_for(table), describe(table), pool_);
 }
 
-Cursor::Cursor(const fs::path& path, Schema schema)
-    : input_(path, std::ios::binary), schema_(std::move(schema)), width_(row_width(schema_)) {
-    if (!input_.seekg(page_size)) throw Error("cannot start table scan");
-}
+Cursor::Cursor(const fs::path& path, Schema schema, std::shared_ptr<BufferPool> pool,
+               std::optional<std::vector<RowId>> matches)
+    : path_(path), schema_(std::move(schema)), pool_(std::move(pool)),
+      matches_(std::move(matches)), pages_(fs::file_size(path) / page_size) {}
 
 bool Cursor::next(Row& row) {
-    while (slot_ == count_) {
-        if (input_.peek() == std::char_traits<char>::eof()) {
-            if (input_.bad()) throw Error("table scan failed");
-            return false;
-        }
-        read_page(input_, page_);
-        count_ = row_count(page_, width_);
-        slot_ = 0;
+    RowId target;
+    if (matches_) {
+        if (match_ == matches_->size()) return false;
+        target = matches_->at(match_++);
+        if (!target.page || target.page >= pages_) throw Error("invalid index row id");
+    } else {
+        target = current_;
+        if (!loaded_ || size_t(target.slot) + 1 == count_) {
+            if (loaded_ + 1 >= pages_) return false;
+            target = {uint32_t(loaded_ + 1), 0};
+        } else ++target.slot;
     }
-    row = decode(schema_, page_.data() + header_size + slot_ * width_);
-    ++slot_;
+    if (loaded_ != target.page) {
+        page_ = pool_->read(path_, target.page);
+        loaded_ = target.page;
+        count_ = record::count(page_, schema_);
+    }
+    row = record::decode(page_, schema_, target.slot);
+    current_ = target;
     return true;
 }
 }  // namespace minimax

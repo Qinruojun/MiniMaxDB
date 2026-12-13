@@ -1,4 +1,6 @@
-# MiniMaxDB
+# MiniMaxDB v0.5
+
+[中文代码阅读指引](docs/reading-guide.md) · [架构与磁盘格式](docs/design.md) · [验证记录](docs/testing.md)
 
 一个用 C++17 编写的单进程关系数据库原型。从 SQL 语法树到磁盘页，可以沿着一条查询读完存储和执行代码。
 
@@ -12,12 +14,12 @@ cd MiniMaxDB
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure
-bash examples/demo.sh
+bash examples/walkthrough.sh
 ```
 
-演示脚本会创建临时数据库，打印查询语法树、建表并插入数据，再启动新进程查询。脚本结束后删除这次演示的数据，可以重复运行。
+演示脚本会创建临时数据库，建表、写入、修改数据并创建索引，再展示语法树、两套查询计划及缓存统计。脚本结束后删除这次演示的数据，可以重复运行。
 
-在 Windows PowerShell 中，进入已编译的项目目录也可以直接运行 `wsl.exe -d Ubuntu-22.04 -- bash examples/demo.sh`。
+在 Windows PowerShell 中，进入已编译的项目目录也可以直接运行 `wsl.exe -d Ubuntu-22.04 -- bash examples/walkthrough.sh`。
 
 ## 使用自己的数据库
 
@@ -53,12 +55,27 @@ Alice | Systems | 85
 ./build/minimaxdb --ast < examples/query.sql
 ```
 
+## 比较查询计划
+
+完成上面的建表脚本后，在相同目录运行一次 changes.sql。它会更新 Bob、删除一条选课记录，并给成绩列创建索引。
+
+```bash
+./build/minimaxdb --db data < examples/changes.sql
+./build/minimaxdb --db data --plan --stats --no-opt < examples/trace.sql
+./build/minimaxdb --db data --plan --stats < examples/trace.sql
+```
+
+`--plan` 执行查询并打印计划，`--no-opt` 使用全表扫描、嵌套循环和连接后过滤。`--stats` 按每次提交打印缓存命中、缺页和淘汰次数。`--pages N` 设置缓冲池页数，默认 64 页，每页 4096 字节。
+
 ## 当前 SQL 范围
 
 | 操作 | 支持范围 |
 | --- | --- |
 | 建表 | `INT` 为有符号 32 位整数，`VARCHAR(n)` 的 n 为字节上限。所有列都要写入非空值，允许空字符串 |
 | 插入 | 每条 `INSERT INTO t VALUES (...)` 按建表顺序写一行，可在脚本中连续写多条 |
+| 更新 | `UPDATE t SET n=n+1, label='new' WHERE id=1`，支持字面量、列引用及单次整数加减，多列赋值都读取原行 |
+| 删除 | `DELETE FROM t WHERE id=1`，省略 WHERE 时删除全部记录 |
+| 索引 | `CREATE INDEX ix ON t (id)`，单列 INT 非唯一 B+ 树，支持等值和范围查询 |
 | 投影 | `*`、`表名.*`、指定列、表别名、输出列别名 |
 | 条件 | 同类型的列或字面量比较，支持 `= <> != < <= > >=`、`AND OR NOT` 和括号 |
 | 连接 | 两个基表的 `[INNER] JOIN ... ON`，支持自连接和重复匹配 |
@@ -66,16 +83,21 @@ Alice | Systems | 85
 
 标识符使用英文字母、数字和下划线，首字符为字母或下划线，最多 63 字节，统一转小写。排序键使用原表列名或表别名限定的列名。语法树可表示的 SQL 范围比执行器更广。
 
-同一数据目录按单进程使用。当前实现提供正常退出后的持久化，查询结果、排序输入和连接右表需能放入内存。事务、崩溃恢复、并发写入、索引、UPDATE、DELETE 和 NULL 语义留待扩展。脚本先整体解析，再顺序执行。某条语句执行失败时，前面已成功的写入会保留。
+同一目录由一个数据库实例独占。v0.5 可读取 v0.1 表，写入新格式后请继续使用新版本。UPDATE 和 DELETE 会整表重写，索引采用批量构建，数据修改后的首次索引访问会重建。查询结果、排序输入、连接右表和建索引时的键值列表需要能放入内存。事务、崩溃恢复、并发写入和 NULL 语义留待扩展。脚本先整体解析，再顺序执行。某条语句执行失败时，前面已成功的写入会保留。
 
 ## 代码导航
 
 | 阅读入口 | 内容 |
 | --- | --- |
 | [main.cpp](src/main.cpp) | 交互输入、脚本模式、命令选项和结果展示 |
-| [engine.cpp](src/engine.cpp) | 解析 SQL、绑定列名、检查类型、组装执行计划 |
-| [operators.cpp](src/operators.cpp) | TableScan、Filter、Project、NestedLoopJoin、Sort |
-| [storage.cpp](src/storage.cpp) | 表文件、页布局、行编解码、扫描游标 |
+| [engine.cpp](src/engine.cpp) | 解析 SQL、分派语句、组装查询结果 |
+| [binder.cpp](src/binder.cpp) | 名称和类型检查、条件与赋值表达式 |
+| [planner.cpp](src/planner.cpp) | 谓词下推、索引范围、连接算法选择 |
+| [operators.cpp](src/operators.cpp) | TableScan、Filter、Project、NestedLoopJoin、HashJoin、Sort |
+| [storage.cpp](src/storage.cpp) | 表文件、扫描游标、整表重写和索引维护 |
+| [record.cpp](src/record.cpp) | 变长记录、页内槽目录和旧格式解码 |
+| [buffer_pool.cpp](src/buffer_pool.cpp) | 写穿缓存、LRU 淘汰和统计 |
+| [btree.cpp](src/btree.cpp) | 磁盘 B+ 树的批量构建与范围查找 |
 | [设计文档](docs/design.md) | 数据流、文件格式、接口约定和扩展位置 |
 | [验证记录](docs/testing.md) | 实测结果、复现步骤与演示顺序 |
 

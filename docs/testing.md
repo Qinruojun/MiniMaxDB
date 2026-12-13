@@ -1,12 +1,12 @@
 # 验证记录与演示流程
 
-首版验证环境为 Windows 的 WSL Ubuntu 22.04，GCC 11.4.0，CMake 3.22.1，C++17，Release 构建。CTest 的 engine 和 cli 两组测试均已通过。
+v0.5 验证环境为 Windows 的 WSL Ubuntu 22.04，GCC 11.4.0，CMake 3.22.1，C++17，Release 构建。CTest 的 engine 和 cli 两组测试均已通过。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 ctest --test-dir build --output-on-failure
-bash examples/demo.sh
+bash examples/walkthrough.sh
 ```
 
 ## 自动验证
@@ -19,9 +19,18 @@ bash examples/demo.sh
 | 过滤与投影 | 测试 INT 上下界、负数、中文、空字符串、字符串内分号、前导零、布尔组合及空结果 | 通过 |
 | 连接与排序 | 核对空右表、自连接、两侧重复键的 4 条结果、多列升降序和按未投影列排序 | 通过 |
 | 拒绝错误输入 | 检查歧义列、未知列、重复列、类型错误、过长字符串、整数溢出和非法字符，核对失败写入后的行数 | 通过 |
+| 修改和删除 | 验证多列交换、跨页增长、整表删除、压缩回收空间、更新中途整数溢出的原表保护 | 通过 |
+| 旧格式 | 读取手工构造的定长页，再追加、建索引、更新并重开。另用 v0.1 原程序创建示例库，v0.5 成功修改并查询 | 通过 |
+| LRU | 容量 2，依次访问页 0、1、0、2、0、1，得到 2 次命中、4 次缺页、2 次淘汰 | 通过 |
+| B+ 树 | 21 万条记录批量建三级树，键 7 的 2100 条匹配跨多个叶页，负数范围返回 4200 条 | 通过 |
+| 计划选择 | 将优化查询和关闭优化后的结果逐行比较，覆盖组合条件、整数边界、字符串连接键、非等值回退、索引失效和重启 | 通过 |
 | 文件异常 | 将测试表截短 1 字节，重新打开时必须报告不完整页 | 通过 |
 
 [引擎测试](../tests/engine_tests.cpp) 直接调用 C++ 接口。[命令行测试](../tests/cli.sh) 调用编译出的程序，使用临时目录隔离每次运行，验证进程退出码和输出内容。
+
+## v0.5 对照实验
+
+在 [阅读指引](reading-guide.md) 的示例中，基线使用 NestedLoopJoin，默认计划使用 IndexScan、过滤下推和 HashJoin。两种计划均按顺序返回 Chen 和 Alice。小表冷缓存下分别发生 4 次与 5 次缺页，统计反映的是数据库缓冲池行为。
 
 ## 五分钟内的演示顺序
 
@@ -32,6 +41,6 @@ bash examples/demo.sh
 | 1:30–2:30 | 执行 `./build/minimaxdb --db "$db" < examples/query.sql`，说明新进程读到了数据，演示按成绩过滤及排序 |
 | 2:30–3:40 | 结合最后一条查询解释 Alice 为什么出现两次、Bob 为什么被过滤、Dora 为什么没有连接结果 |
 | 3:40–4:15 | 执行 `./build/minimaxdb --db "$db" -c "SELECT missing FROM student;"`，展示绑定阶段的报错 |
-| 4:15–4:45 | 运行 CTest，说明跨页验证、当前适用范围和后续优化方向 |
+| 4:15–4:55 | 运行 `bash examples/walkthrough.sh`，对比最后两套连接计划及相同输出 |
 
 以上为功能验证。这里的行数和页数用于核对正确性，未进行吞吐量或延迟基准测量。

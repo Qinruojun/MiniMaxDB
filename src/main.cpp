@@ -27,28 +27,47 @@ void print_result(const minimax::Result& result) {
 void run(int argc, char** argv) {
     std::string directory = "data";
     std::optional<std::string> command;
-    bool ast = false;
+    bool ast = false, plan = false, stats = false, optimize = true;
+    size_t pages = 64;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--db" && i + 1 < argc) directory = argv[++i];
         else if (arg == "-c" && i + 1 < argc) command = argv[++i];
         else if (arg == "--ast") ast = true;
-        else if (arg == "--help") {
-            std::cout << "minimaxdb [--db DIR] [--ast] [-c SQL]\n"
+        else if (arg == "--plan") plan = true;
+        else if (arg == "--stats") stats = true;
+        else if (arg == "--no-opt") optimize = false;
+        else if (arg == "--pages" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error("expected a positive number of pages");
+            pages = std::stoull(value);
+        } else if (arg == "--help") {
+            std::cout << "minimaxdb [--db DIR] [--ast] [--plan] [--stats] [--pages N] [--no-opt] [-c SQL]\n"
                          "Without -c, read a SQL script from stdin or use the interactive prompt.\n";
             return;
         } else throw std::runtime_error("invalid option or missing argument: " + arg);
     }
 
     std::optional<minimax::Engine> engine;
-    if (!ast) engine.emplace(directory);
+    if (!ast) engine.emplace(directory, pages, optimize);
     auto submit = [&](const std::string& sql) {
         if (sql.find_first_not_of(" \t\r\n") == std::string::npos) return;
         if (ast) {
             minimax::print_ast(sql);
             return;
         }
-        for (const auto& result : engine->execute(sql)) print_result(result);
+        const auto before = engine->stats();
+        for (const auto& result : engine->execute(sql)) {
+            if (plan && !result.plan.empty()) std::cout << "Plan: " << result.plan << '\n';
+            print_result(result);
+        }
+        if (stats) {
+            const auto after = engine->stats();
+            std::cout << "BufferPool hits=" << after.hits - before.hits
+                      << " misses=" << after.misses - before.misses
+                      << " evictions=" << after.evictions - before.evictions << '\n';
+        }
     };
     if (command) return submit(*command);
     if (!isatty(STDIN_FILENO)) {

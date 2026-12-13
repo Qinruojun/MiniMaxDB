@@ -1,0 +1,143 @@
+# MiniMaxDB v0.5 代码阅读指引
+
+第一次读，先追踪一行数据。打开 [查询脚本](../examples/trace.sql)、[engine.cpp](../src/engine.cpp#L129) 和 [operators.cpp](../src/operators.cpp#L80)，在仓库根目录的 Linux 或 WSL 终端运行下面的命令。首次构建参见 [README](../README.md)。
+
+```bash
+bash examples/walkthrough.sh
+```
+
+脚本使用临时数据库，退出后自动清理。它先把 Bob 改为 Bob Lee，成绩由 55 改为 65，删除 Alice 的 Systems 选课记录，再为成绩创建索引。最后两次执行的连接查询完全相同。
+
+```sql
+SELECT s.name, e.course, s.score
+FROM student AS s JOIN enrollment AS e ON s.id = e.student_id
+WHERE s.score >= 80 AND s.score < 95
+ORDER BY s.score DESC, e.course;
+```
+
+```text
+name | course | score
+Chen | Algorithms | 92
+Alice | Databases | 85
+(2 rows)
+```
+
+**读完第一遍，试着解释 Chen 为什么先输出，Alice 为什么只出现一次，以及成绩列在连接前后的位置。** 下面的时间是建议阅读节奏。每个链接都指向这个版本里对应的函数或类型。
+
+## 0–5 分钟 · 认清数据长什么样
+
+| 名字 | 看哪里 | 在这条查询里代表什么 |
+| --- | --- | --- |
+| Value、Row、Schema | [storage.h](../src/storage.h#L15) | 一个值、一行值、一组列定义。Alice 对应的行是 `[1, "Alice", 85]` |
+| Field、Fields | [planner.h](../src/planner.h#L7) | 为列补上表名或别名，区分来自不同表的列 |
+| Predicate | [storage.h](../src/storage.h#L57) | 接收一行、返回真假的可调用对象，例如检查第三个值是否至少为 80 |
+| Operator、Plan | [operators.h](../src/operators.h#L9) | 每个算子用 `next(row)` 交付一行。Plan 是独占这个算子的智能指针 |
+| RowId | [btree.h](../src/btree.h#L7) | 一条记录在表文件中的页号和槽号。表重写后位置可能改变 |
+| Result | [engine.h](../src/engine.h#L6) | 列名、结果行、状态消息和可打印的执行计划 |
+
+## 5–15 分钟 · 跟着查询走一遍
+
+```mermaid
+flowchart TD
+    A["main.cpp · submit"] --> B["Engine::execute → parse → execute_one"]
+    B --> C["query · 字段绑定、排序键、投影下标"]
+    C --> D["plan_sources · 拆分条件和选择算子"]
+    D --> E["左输入 · IndexScan → Filter × 2"]
+    D --> F["右输入 · TableScan"]
+    E --> G["HashJoin"]
+    F --> G
+    G --> H["Sort → Project → Result"]
+```
+
+1. 在 [run](../src/main.cpp#L27) 找到 `submit`。带 `--ast` 时只打印 Hyrise 生成的语法树。带 `--plan` 时会执行语句并显示查询计划。
+2. 跳到 [Engine::execute](../src/engine.cpp#L180)，读 [execute_one](../src/engine.cpp#L167) 的 switch。每个 SQL 语句只有一个入口，先跟进 `kStmtSelect`。
+3. 在 [query](../src/engine.cpp#L129) 的两次 `bind_table` 后暂停。左表有 3 列，所以 `split = 3`。下表是拼接行的字段布局。
+4. 看 [resolve](../src/binder.cpp#L22) 如何把名字变为下标，再看 [bind_predicate](../src/binder.cpp#L53) 如何把比较表达式变成函数。可以理解为先确定每次去哪里取值，再对每行重复调用。
+5. 跳过内部细节，先看 [plan_sources](../src/planner.cpp#L101) 最终交给 `query` 的算子。回到 `query` 末尾，看排序、投影和收集结果的循环。
+
+| 下标 | 0 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| 字段 | s.id | s.name | s.score | e.student_id | e.course |
+| 连接后的 Alice | 1 | Alice | 85 | 1 | Databases |
+
+连接键在拼接行内是 0 和 3。构建右表哈希桶时只有右表这一行，所以右键下标为 `3 - split = 0`。排序键为 `[2 降序, 4 升序]`。最后投影取 `[1, 4, 2]`，得到 `["Alice", "Databases", 85]`。Chen 的 92 分排在 85 分前，Alice 的另一次选课已在准备阶段删除。
+
+## 15–25 分钟 · 比较两套执行计划
+
+```text
+--no-opt
+[TableScan(student)] + [TableScan(enrollment)]
+  → NestedLoopJoin → Filter → Filter → Sort → Project
+
+默认
+[IndexScan(student.by_score, 80..94) → Filter → Filter] + [TableScan(enrollment)]
+  → HashJoin → Sort → Project
+```
+
+- [conjuncts 与 sources](../src/planner.cpp#L13) 把顶层 AND 拆成两项。两项都只用 s.score，就可以在连接前筛选学生。跨表 OR 要保留整体，否则可能把满足另一分支的记录提前丢掉。
+- [choose_index](../src/planner.cpp#L43) 把两个整数条件求交为闭区间 80 到 94。范围使用 64 位边界，能表示超出 INT 最大值的空区间。索引先挑出候选行，Filter 再核对原条件。
+- [join_keys](../src/planner.cpp#L28) 找跨表等值键。找到时进入 [HashJoin](../src/operators.cpp#L80)，先把右表记录按键放入桶，再逐行用左键探测。每次输出都保留桶内游标，所以下次调用还能返回同键的其他记录。完整 ON 条件会复查其余限制。
+- 对照 [NestedLoopJoin](../src/operators.cpp#L52)。本例 4 个学生和 3 条选课产生 12 对候选行。提前过滤后只有两个学生探测哈希桶，各找到一个匹配。把等号改成小于号，观察优化器回退到嵌套循环。
+
+实测基线计划有 4 次缓存缺页，优化计划有 5 次。两个小表各有一个表头页和一个数据页，索引额外占一页。两名学生又都落在同一个数据页，所以索引减少了连接候选数，却多访问了一个页。当前优化器按规则选计划，耗时还取决于数据分布、缓存和实现开销。
+
+**留意真正开始读数据的时刻。** [Sort](../src/operators.cpp#L114) 在构造时收集全部输入，HashJoin 也在构造时读完右表。单步调试时，在 `plan->next(row)` 才打断点会错过前面的读表过程。先在 `HashJoin` 构造函数和 `Sort` 构造函数停一次。
+
+## 25–35 分钟 · 看清一条记录怎样落盘
+
+下面几段命令在同一个 Bash 终端运行。新目录会保留，方便反复检查文件。
+
+```bash
+db=$(mktemp -d)
+bin=./build/minimaxdb
+"$bin" --db "$db" < examples/setup.sql
+od -An -tx1 -j 4096 -N 14 "$db/student.tbl"
+od -An -tx1 -j 8177 -N 15 "$db/student.tbl"
+```
+
+第一页数据从文件偏移 4096 开始。对照 [record::append](../src/record.cpp#L44) 和 [decode](../src/record.cpp#L81) 读这两行十六进制。
+
+```text
+53 4c 54 32 04 00 f1 0f e4 0f d6 0f c8 0f
+01 00 00 00 05 00 41 6c 69 63 65 55 00 00 00
+```
+
+- 首行前四字节是 SLT2，接着的 04 00 是行数。槽 0 的 f1 0f 按小端读取为 4081。加上该页起点 4096 就得到 8177。
+- 第二行是 Alice 的 15 字节。4 字节学号为 1，2 字节长度为 5，随后 5 字节是 Alice，最后四字节为成绩 85。VARCHAR(32) 在这里用掉 7 字节。
+- 读 [Cursor::next](../src/storage.cpp#L232) 的两条路径。顺序扫描递增槽号，索引扫描从命中列表取 RowId，二者都把页和槽号交给 decode。
+
+## 35–45 分钟 · 从写入追到索引和缓存
+
+```bash
+"$bin" --db "$db" < examples/changes.sql
+"$bin" --db "$db" --plan --stats < examples/trace.sql
+"$bin" --db "$db" -c 'UPDATE student SET score=score+1 WHERE id=1;'
+ls "$db"
+"$bin" --db "$db" --plan -c 'SELECT name FROM student WHERE score=86;'
+ls "$db"
+```
+
+1. [update_rows](../src/engine.cpp#L70) 在每行的旧值上计算 SET。进入 [Storage::rewrite](../src/storage.cpp#L153)，观察匹配的行如何更新或跳过，保留的行如何重新打包。整数溢出会在发布临时文件前抛出异常。
+2. 重排后旧 RowId 可能指向其他行。第一次 ls 只见表文件，索引定义还在第 0 页。[index_scan](../src/storage.cpp#L209) 检查索引文件，缺失就重建。第二次 ls 能看到 `student.tbl.by_score.idx`。
+3. [BPlusTree::build](../src/btree.cpp#L20) 将键和 RowId 排序后写叶页，再自底向上写内部页。根在文件最后一页。[search](../src/btree.cpp#L69) 按孩子的最大键向下找，再沿叶链走到上界。这里只有一页索引，想看三级树可在 [tree_and_cache_test](../tests/engine_tests.cpp#L140) 里打断点。
+
+```bash
+q='SELECT name FROM student WHERE score=86; SELECT name FROM student WHERE score=86;'
+"$bin" --db "$db" --stats --pages 1 -c "$q"
+"$bin" --db "$db" --stats --pages 64 -c "$q"
+```
+
+这两次运行都返回两次 Alice。容量 1 页时实测为 4 次命中、6 次缺页、5 次淘汰。容量 64 页时为 7 次命中、3 次缺页、0 次淘汰。
+
+[BufferPool::read](../src/buffer_pool.cpp#L35) 依据文件名和页号查找，命中即移到链表头。看 [remember](../src/buffer_pool.cpp#L53) 如何在容量不足时淘汰尾部。每次启动程序都有独立的缓存，上面每条命令内部的两次查询共享缓存。统计按整次提交汇总，miss 只说明需要向文件系统取页，操作系统仍可能命中自己的缓存。
+
+## 改代码时从哪里开始
+
+| 想验证的行为 | 先看实现 | 对照测试 |
+| --- | --- | --- |
+| 更新到一半溢出，原来的数据还在吗 | [assignment](../src/binder.cpp#L86) 和 [rewrite](../src/storage.cpp#L153) | [mutation_test](../tests/engine_tests.cpp#L79) |
+| 打开索引或换连接算法后会少行吗 | [plan_sources](../src/planner.cpp#L101) | [index_test](../tests/engine_tests.cpp#L103) |
+| 重复键跨越多个叶页时能找全吗 | [search](../src/btree.cpp#L69) | [tree_and_cache_test](../tests/engine_tests.cpp#L140) |
+| 老版本的文件怎么读 | [record::decode](../src/record.cpp#L81) | [legacy_test](../tests/engine_tests.cpp#L159) |
+
+需要逐行调试时用 `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug` 和 `cmake --build build-debug -j 4`。将调试程序设为 `build-debug/minimaxdb`，工作目录设为仓库根目录，参数中的 `--db` 使用上面 `echo "$db"` 打印的目录。最短的断点路线是 `query → plan_sources → BPlusTree::search → Cursor::next → record::decode`。

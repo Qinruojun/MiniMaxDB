@@ -76,6 +76,106 @@ void query_test(const fs::path& dir) {
               .at(0).rows == std::vector<Row>{{1,1}}, "self join");
 }
 
+void mutation_test(const fs::path& dir) {
+    Engine db(dir, 2);
+    db.execute("CREATE TABLE items (id INT, n INT, label VARCHAR(2000));"
+               "INSERT INTO items VALUES (1, 2, 'a');"
+               "INSERT INTO items VALUES (3, 2147483647, 'b');"
+               "INSERT INTO items VALUES (5, 6, 'c');");
+    auto file = dir / "items.tbl";
+    check(fs::file_size(file) == 2 * page_size, "short VARCHAR should share a page");
+    rejects([&] { db.execute("UPDATE items SET n=n+1"); }, "out of range");
+    check(db.execute("SELECT n FROM items WHERE id=1").at(0).rows == std::vector<Row>{{2}},
+          "failed update changed earlier rows");
+    db.execute("UPDATE items SET id=n, n=id WHERE id=1");
+    check(db.execute("SELECT n FROM items WHERE id=2").at(0).rows == std::vector<Row>{{1}},
+          "assignments must read old values");
+    auto updated = db.execute("UPDATE items SET label='" + std::string(2000, 'x') + "'");
+    check(updated.at(0).message == "UPDATE 3" && fs::file_size(file) == 3 * page_size,
+          "growing rows must spill to another page");
+    check(db.execute("DELETE FROM items WHERE n=1").at(0).message == "DELETE 1", "delete count");
+    check(fs::file_size(file) == 2 * page_size, "delete should compact pages");
+    rejects([&] { db.execute("UPDATE items SET id='bad' WHERE id=0"); }, "type mismatch");
+    check(db.execute("DELETE FROM items").at(0).message == "DELETE 2", "delete all");
+    check(Engine(dir).execute("SELECT * FROM items").at(0).rows.empty(), "reopen after delete");
+}
+
+void index_test(const fs::path& dir) {
+    Engine db(dir, 3);
+    db.execute("CREATE TABLE scores (id INT, score INT, label VARCHAR(20));"
+               "CREATE INDEX ix ON scores (score);");
+    check(db.execute("SELECT * FROM scores WHERE score=1").at(0).rows.empty(), "empty index");
+    db.execute("INSERT INTO scores VALUES (1, 10, 'aa');"
+               "INSERT INTO scores VALUES (2, 10, 'bb');"
+               "INSERT INTO scores VALUES (3, -20, 'aa');"
+               "CREATE INDEX pk ON scores (id);");
+    rejects([&] { db.execute("CREATE INDEX bad_ix ON scores (label)"); }, "INT column");
+    rejects([&] { db.execute("CREATE INDEX other ON scores (score)"); }, "already exists");
+    auto compare = [&](const std::string& sql, const std::string& expected) {
+        auto result = db.execute(sql).at(0);
+        check(result.plan.find(expected) != std::string::npos, result.plan);
+        auto baseline = Engine(dir, 3, false).execute(sql).at(0);
+        check(result.rows == baseline.rows, "different optimized results: " + sql);
+    };
+    compare("SELECT id FROM scores WHERE -20 < score AND score <= 10 ORDER BY id", "IndexScan");
+    compare("SELECT id FROM scores WHERE 10 = score OR id=3 ORDER BY id", "TableScan");
+    compare("SELECT id FROM scores WHERE score > 2147483647", "IndexScan");
+    compare("SELECT id FROM scores WHERE score < -2147483648", "IndexScan");
+    compare("SELECT id FROM scores WHERE score=10 AND label='aa'", "IndexScan");
+    compare("SELECT x.id,y.id FROM scores x JOIN scores y ON y.label=x.label AND y.id>x.id "
+            "WHERE y.score < 11 AND x.id>0 ORDER BY x.id,y.id", "HashJoin");
+    compare("SELECT x.id,y.id FROM scores x JOIN scores y ON x.id<y.id ORDER BY x.id,y.id",
+            "NestedLoopJoin");
+    db.execute("UPDATE scores SET score=score+1 WHERE id=1");
+    compare("SELECT id FROM scores WHERE score=11", "IndexScan");
+    db.execute("DELETE FROM scores WHERE id=2");
+    compare("SELECT id FROM scores WHERE score=10", "IndexScan");
+    db.execute("INSERT INTO scores VALUES (4, 11, 'x')");
+    compare("SELECT id FROM scores WHERE score=11 ORDER BY id", "IndexScan");
+    auto result = Engine(dir).execute("SELECT id FROM scores WHERE score=11 ORDER BY id").at(0);
+    check(result.rows == std::vector<Row>{{1},{4}} && result.plan.find("IndexScan") != std::string::npos,
+          "persisted index after restart");
+}
+
+void tree_and_cache_test(const fs::path& dir) {
+    // 三级树，键 7 横跨多个叶页。叶页 408 项，内部页最多 510 个孩子。
+    const auto file = dir / "tree.idx";
+    std::vector<IndexEntry> entries;
+    for (uint32_t i = 0; i < 210000; ++i)
+        entries.push_back({int32_t(i % 100) - 50, {1 + i / 100, uint16_t(i % 100)}});
+    BPlusTree::build(file, std::move(entries));
+    BufferPool pool(2);
+    auto hits = BPlusTree::search(pool, file, {7, 7});
+    check(hits.size() == 2100 && hits.front().slot == 57 && hits.back().page == 2100,
+          "duplicate keys spanning leaves");
+    check(BPlusTree::search(pool, file, {-50, -49}).size() == 4200, "negative range");
+    check(BPlusTree::search(pool, file, {50, 60}).empty(), "above max");
+    BufferPool cache(2);
+    for (size_t page : {0, 1, 0, 2, 0, 1}) cache.read(file, page);
+    auto stats = cache.stats();
+    check(stats.hits == 2 && stats.misses == 4 && stats.evictions == 2, "LRU order");
+}
+
+void legacy_test(const fs::path& dir) {
+    // v0.1 定长记录 (id INT, tag VARCHAR(8))，独立构造旧文件。
+    Page head{'M','M','D','1',2,0,0,0,2,0,0,'i','d',3,8,0,'t','a','g'};
+    Page data{'D','A','T','A',2,0,0,0,1,0,0,0,1,0,'a'};
+    data[22] = 2;
+    data[26] = 1;
+    data[28] = 'b';
+    std::ofstream out(dir / "old_rows.tbl", std::ios::binary);
+    write_page(out, head);
+    write_page(out, data);
+    out.close();
+    Engine db(dir);
+    db.execute("INSERT INTO old_rows VALUES (3, 'c'); CREATE INDEX old_id ON old_rows (id);");
+    check(db.execute("SELECT tag FROM old_rows WHERE id=2").at(0).rows == std::vector<Row>{{"b"}},
+          "old fixed-width data page");
+    db.execute("UPDATE old_rows SET tag='changed' WHERE id=1");
+    check(Engine(dir).execute("SELECT tag FROM old_rows ORDER BY id").at(0).rows ==
+          std::vector<Row>{{"changed"},{"b"},{"c"}}, "migration after rewrite");
+}
+
 void error_test(const fs::path& dir) {
     Engine db(dir);
     db.execute("CREATE TABLE empty_table (id INT);");
@@ -98,7 +198,7 @@ void error_test(const fs::path& dir) {
     bad("INSERT INTO empty_table VALUES (1, 2)", "wrong number");
     bad("SELECT DISTINCT id FROM empty_table", "expected SELECT");
     bad("SELECT * FROM empty_table LIMIT 1", "expected SELECT");
-    bad("DELETE FROM empty_table", "supported statements");
+    bad("DROP TABLE empty_table", "supported statements");
     check(db.execute("SELECT * FROM empty_table").at(0).rows.empty(), "rejected writes changed table");
 }
 }  // namespace
@@ -110,6 +210,10 @@ int main() {
         storage_test(dir);
         query_test(dir);
         error_test(dir);
+        mutation_test(dir);
+        index_test(dir);
+        tree_and_cache_test(dir);
+        legacy_test(dir);
         fs::remove_all(dir);
         std::cout << "storage, queries and error handling passed\n";
     } catch (const std::exception& error) {
