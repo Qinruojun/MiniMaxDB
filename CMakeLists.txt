@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(MiniMaxDB VERSION 0.5.0 LANGUAGES CXX)
+project(MiniMaxDB VERSION 0.7.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -21,7 +21,8 @@ target_include_directories(sqlparser SYSTEM PUBLIC "${hyrise_SOURCE_DIR}/src")
 
 add_library(minimax
     src/buffer_pool.cpp src/btree.cpp src/record.cpp src/storage.cpp
-    src/operators.cpp src/binder.cpp src/planner.cpp src/engine.cpp)
+    src/operators.cpp src/binder.cpp src/planner.cpp src/engine.cpp
+    src/transaction.cpp src/wal.cpp)
 target_include_directories(minimax PUBLIC src)
 target_link_libraries(minimax PRIVATE sqlparser)
 target_compile_options(minimax PRIVATE -Wall -Wextra -Wpedantic)
@@ -30,6 +31,13 @@ target_link_libraries(minimaxdb PRIVATE minimax)
 
 include(CTest)
 if(BUILD_TESTING)
+    target_compile_definitions(minimax PRIVATE MINIMAX_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(transaction_tests tests/transaction_tests.cpp)
+    target_compile_definitions(transaction_tests PRIVATE MINIMAX_TESTING)
+    target_link_libraries(transaction_tests PRIVATE minimax Threads::Threads)
+    add_test(NAME transactions COMMAND transaction_tests)
+    set_tests_properties(transactions PROPERTIES TIMEOUT 60)
     add_executable(engine_tests tests/engine_tests.cpp)
     target_link_libraries(engine_tests PRIVATE minimax)
     add_test(NAME engine COMMAND engine_tests)

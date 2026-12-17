@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage.h"
+#include "wal.h"
 
 namespace minimax {
 struct Result {
@@ -12,14 +13,26 @@ struct Result {
 
 class Engine {
 public:
-    explicit Engine(const std::filesystem::path& directory, size_t pages = 64, bool optimize = true)
-        : storage_(directory, pages), optimize_(optimize) {}
-    CacheStats stats() const { return storage_.stats(); }
-    std::vector<Result> execute(const std::string& sql) const;
+    explicit Engine(const std::filesystem::path& directory, size_t pages = 64, bool optimize = true);
+    ~Engine();
+    CacheStats stats() const;
+    bool in_transaction() const { return transaction_ != nullptr; }
+    std::vector<Result> execute(const std::string& sql);
 
 private:
-    Storage storage_;
+    struct Transaction;
+    void begin();
+    void commit();
+    void rollback();
+    Result run(bool read_only, const std::function<Result(const Storage&)>& statement);
+    std::filesystem::path directory_;
+    size_t pages_;
     bool optimize_;
+    Storage committed_;
+    wal::Versions cached_versions_;
+    CacheStats past_{};
+    std::unique_ptr<Transaction> transaction_;
+    bool failed_ = false;
 };
 
 void print_ast(const std::string& sql);

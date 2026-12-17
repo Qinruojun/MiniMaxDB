@@ -75,7 +75,11 @@ Storage::Storage(fs::path directory, size_t capacity)
 }
 
 fs::path Storage::path_for(const std::string& table) const {
-    return directory_ / (identifier(table) + ".tbl");
+    const auto file = identifier(table) + ".tbl";
+    const auto path = directory_ / file;
+    if (!source_.empty() && !fs::exists(path) && fs::exists(source_ / file))
+        fs::copy_file(source_ / file, path);
+    return path;
 }
 
 void Storage::create(std::string table, Schema schema) const {
@@ -87,6 +91,7 @@ void Storage::create(std::string table, Schema schema) const {
     write_page(output, page);
     finish(output);
     file.publish(*pool_);
+    writes_.insert(identifier(table));
 }
 
 TableInfo Storage::info(const std::string& table) const {
@@ -148,6 +153,7 @@ void Storage::insert(const std::string& table, const Row& row) const {
     }
     invalidate_indexes(table, meta);
     pool_->write(path, number, page);
+    writes_.insert(identifier(table));
 }
 
 size_t Storage::rewrite(const std::string& table, Predicate matches, Update update) const {
@@ -176,6 +182,7 @@ size_t Storage::rewrite(const std::string& table, Predicate matches, Update upda
     finish(output);
     invalidate_indexes(table, meta);
     file.publish(*pool_);
+    writes_.insert(identifier(table));
     return changed;
 }
 
@@ -204,6 +211,7 @@ void Storage::create_index(const std::string& table, std::string name, const std
     const auto page = header(meta);
     build_index(table, meta.indexes.back());
     pool_->write(path_for(table), 0, page);
+    writes_.insert(identifier(table));
 }
 
 Cursor Storage::index_scan(const std::string& table, const IndexDef& index, KeyRange range) const {

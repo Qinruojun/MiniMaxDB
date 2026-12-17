@@ -69,17 +69,29 @@ void run(int argc, char** argv) {
                       << " evictions=" << after.evictions - before.evictions << '\n';
         }
     };
-    if (command) return submit(*command);
+    auto batch = [&](const std::string& sql) {
+        submit(sql);
+        if (engine && engine->in_transaction())
+            throw std::runtime_error("unfinished transaction rolled back at end of input");
+    };
+    if (command) return batch(*command);
     if (!isatty(STDIN_FILENO)) {
         std::string script(std::istreambuf_iterator<char>(std::cin), {});
         if (std::cin.bad()) throw std::runtime_error("could not read SQL script");
-        return submit(script);
+        return batch(script);
     }
 
     std::cout << "MiniMaxDB | End SQL with ;   .clear to reset   .quit to exit\n";
     std::string line, buffer;
-    while (std::cout << (buffer.empty() ? "minimax> " : "     ... ") && std::getline(std::cin, line)) {
-        if (line == ".quit") return;
+    auto prompt = [&] {
+        if (!buffer.empty()) return "     ... ";
+        return engine && engine->in_transaction() ? "minimax*> " : "minimax> ";
+    };
+    while (std::cout << prompt() && std::getline(std::cin, line)) {
+        if (line == ".quit") {
+            buffer.clear();
+            break;
+        }
         if (line == ".clear") {
             buffer.clear();
             continue;
@@ -96,6 +108,7 @@ void run(int argc, char** argv) {
         buffer.clear();
     }
     submit(buffer);
+    if (engine && engine->in_transaction()) std::cerr << "Uncommitted transaction rolled back.\n";
 }
 }  // namespace
 

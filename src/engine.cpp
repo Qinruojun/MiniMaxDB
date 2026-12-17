@@ -165,7 +165,6 @@ Result query(const Storage& storage, const hsql::SelectStatement& stmt, bool opt
 }
 
 Result execute_one(const Storage& storage, const hsql::SQLStatement& stmt, bool optimize) {
-    if (stmt.hints) throw Error("SQL hints unsupported");
     switch (stmt.type()) {
         case hsql::kStmtCreate: return execute_create(storage, static_cast<const hsql::CreateStatement&>(stmt));
         case hsql::kStmtInsert: return insert_row(storage, static_cast<const hsql::InsertStatement&>(stmt));
@@ -177,11 +176,41 @@ Result execute_one(const Storage& storage, const hsql::SQLStatement& stmt, bool 
 }
 }  // namespace
 
-std::vector<Result> Engine::execute(const std::string& sql) const {
-    auto ast = parse(sql);
-    std::vector<Result> results;
-    for (auto* stmt : ast.getStatements()) results.push_back(execute_one(storage_, *stmt, optimize_));
-    return results;
+std::vector<Result> Engine::execute(const std::string& sql) {
+    try {
+        auto ast = parse(sql);
+        std::vector<Result> results;
+        for (auto* stmt : ast.getStatements()) {
+            if (stmt->hints) throw Error("SQL hints unsupported");
+            const auto* tx = stmt->type() == hsql::kStmtTransaction
+                ? static_cast<const hsql::TransactionStatement*>(stmt) : nullptr;
+            if (failed_ && (!tx || tx->command != hsql::kRollbackTransaction))
+                throw Error("transaction aborted; use ROLLBACK");
+            if (tx) {
+                const auto command = tx->command;
+                if (command == hsql::kRollbackTransaction) {
+                    rollback();
+                    results.push_back({{}, {}, "ROLLBACK"});
+                    continue;
+                }
+                if (command == hsql::kBeginTransaction) {
+                    begin();
+                    results.push_back({{}, {}, "BEGIN"});
+                } else if (command == hsql::kCommitTransaction) {
+                    commit();
+                    results.push_back({{}, {}, "COMMIT"});
+                } else throw Error("unknown transaction command");
+            } else {
+                results.push_back(run(stmt->type() == hsql::kStmtSelect, [&](const Storage& view) {
+                    return execute_one(view, *stmt, optimize_);
+                }));
+            }
+        }
+        return results;
+    } catch (...) {
+        failed_ = in_transaction();
+        throw;
+    }
 }
 
 void print_ast(const std::string& sql) {
@@ -198,7 +227,8 @@ void print_ast(const std::string& sql) {
             std::cout << "CreateStatement\n\t" << create.tableName << '\n';
             for (const auto* col : *create.columns)
                 std::cout << "\t\t" << col->name << " " << col->type << '\n';
-        } else if (stmt->type() == hsql::kStmtInsert || stmt->type() == hsql::kStmtSelect) {
+        } else if (stmt->type() == hsql::kStmtInsert || stmt->type() == hsql::kStmtSelect ||
+                   stmt->type() == hsql::kStmtTransaction) {
             hsql::printStatementInfo(stmt);
         } else if (stmt->type() == hsql::kStmtUpdate) {
             const auto& update = static_cast<const hsql::UpdateStatement&>(*stmt);

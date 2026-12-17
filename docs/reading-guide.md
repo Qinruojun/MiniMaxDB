@@ -1,4 +1,4 @@
-# MiniMaxDB v0.5 代码阅读指引
+# MiniMaxDB v0.7 代码阅读指引
 
 第一次读，先追踪一行数据。打开 [查询脚本](../examples/trace.sql)、[engine.cpp](../src/engine.cpp#L129) 和 [operators.cpp](../src/operators.cpp#L80)，在仓库根目录的 Linux 或 WSL 终端运行下面的命令。首次构建参见 [README](../README.md)。
 
@@ -39,7 +39,7 @@ Alice | Databases | 85
 
 ```mermaid
 flowchart TD
-    A["main.cpp · submit"] --> B["Engine::execute → parse → execute_one"]
+    A["main.cpp · submit"] --> B["Engine::execute → parse → Engine::run → execute_one"]
     B --> C["query · 字段绑定、排序键、投影下标"]
     C --> D["plan_sources · 拆分条件和选择算子"]
     D --> E["左输入 · IndexScan → Filter × 2"]
@@ -50,7 +50,7 @@ flowchart TD
 ```
 
 1. 在 [run](../src/main.cpp#L27) 找到 `submit`。带 `--ast` 时只打印 Hyrise 生成的语法树。带 `--plan` 时会执行语句并显示查询计划。
-2. 跳到 [Engine::execute](../src/engine.cpp#L180)，读 [execute_one](../src/engine.cpp#L167) 的 switch。每个 SQL 语句只有一个入口，先跟进 `kStmtSelect`。
+2. 跳到 [Engine::execute](../src/engine.cpp#L179)，跟进 [Engine::run](../src/transaction.cpp#L111) 看它选择哪个存储目录，然后读 [execute_one](../src/engine.cpp#L167) 的 switch。每个 SQL 语句只有一个入口，先跟进 `kStmtSelect`。
 3. 在 [query](../src/engine.cpp#L129) 的两次 `bind_table` 后暂停。左表有 3 列，所以 `split = 3`。下表是拼接行的字段布局。
 4. 看 [resolve](../src/binder.cpp#L22) 如何把名字变为下标，再看 [bind_predicate](../src/binder.cpp#L53) 如何把比较表达式变成函数。可以理解为先确定每次去哪里取值，再对每行重复调用。
 5. 跳过内部细节，先看 [plan_sources](../src/planner.cpp#L101) 最终交给 `query` 的算子。回到 `query` 末尾，看排序、投影和收集结果的循环。
@@ -104,7 +104,7 @@ od -An -tx1 -j 8177 -N 15 "$db/student.tbl"
 
 - 首行前四字节是 SLT2，接着的 04 00 是行数。槽 0 的 f1 0f 按小端读取为 4081。加上该页起点 4096 就得到 8177。
 - 第二行是 Alice 的 15 字节。4 字节学号为 1，2 字节长度为 5，随后 5 字节是 Alice，最后四字节为成绩 85。VARCHAR(32) 在这里用掉 7 字节。
-- 读 [Cursor::next](../src/storage.cpp#L232) 的两条路径。顺序扫描递增槽号，索引扫描从命中列表取 RowId，二者都把页和槽号交给 decode。
+- 读 [Cursor::next](../src/storage.cpp#L240) 的两条路径。顺序扫描递增槽号，索引扫描从命中列表取 RowId，二者都把页和槽号交给 decode。
 
 ## 35–45 分钟 · 从写入追到索引和缓存
 
@@ -117,8 +117,8 @@ ls "$db"
 ls "$db"
 ```
 
-1. [update_rows](../src/engine.cpp#L70) 在每行的旧值上计算 SET。进入 [Storage::rewrite](../src/storage.cpp#L153)，观察匹配的行如何更新或跳过，保留的行如何重新打包。整数溢出会在发布临时文件前抛出异常。
-2. 重排后旧 RowId 可能指向其他行。第一次 ls 只见表文件，索引定义还在第 0 页。[index_scan](../src/storage.cpp#L209) 检查索引文件，缺失就重建。第二次 ls 能看到 `student.tbl.by_score.idx`。
+1. [update_rows](../src/engine.cpp#L70) 在每行的旧值上计算 SET。进入 [Storage::rewrite](../src/storage.cpp#L159)，观察匹配的行如何更新或跳过，保留的行如何重新打包。整数溢出会在发布临时文件前抛出异常。
+2. 重排后旧 RowId 可能指向其他行。第一次 ls 只见表文件，索引定义还在第 0 页。[index_scan](../src/storage.cpp#L217) 检查索引文件，缺失就重建。第二次 ls 能看到 `student.tbl.by_score.idx`。
 3. [BPlusTree::build](../src/btree.cpp#L20) 将键和 RowId 排序后写叶页，再自底向上写内部页。根在文件最后一页。[search](../src/btree.cpp#L69) 按孩子的最大键向下找，再沿叶链走到上界。这里只有一页索引，想看三级树可在 [tree_and_cache_test](../tests/engine_tests.cpp#L140) 里打断点。
 
 ```bash
@@ -131,11 +131,17 @@ q='SELECT name FROM student WHERE score=86; SELECT name FROM student WHERE score
 
 [BufferPool::read](../src/buffer_pool.cpp#L35) 依据文件名和页号查找，命中即移到链表头。看 [remember](../src/buffer_pool.cpp#L53) 如何在容量不足时淘汰尾部。每次启动程序都有独立的缓存，上面每条命令内部的两次查询共享缓存。统计按整次提交汇总，miss 只说明需要向文件系统取页，操作系统仍可能命中自己的缓存。
 
+## 45–60 分钟 · 追踪一次转账
+
+运行[转账脚本](../examples/transactions.sql)，再做[双终端实验](transactions.md)。先在 [begin](../src/transaction.cpp#L83) 记下钱包的表版本，再让第二个会话修改余额。第一个会话的查询仍从自己的目录读到旧值。停在 [commit](../src/transaction.cpp#L96)，比较 `current[name]` 和 `tx->snapshot[name]`，就能看懂为什么提交失败。
+
+接下来单步跟进一次成功提交，观察 [wal::commit](../src/wal.cpp#L177) 里 pending 何时改名为 wal。试着回答一个问题。如果两个表只替换了一个，为什么重启后不会重复扣款？用 [recovery](../tests/transaction_tests.cpp#L143) 的三个崩溃点核对答案。
+
 ## 改代码时从哪里开始
 
 | 想验证的行为 | 先看实现 | 对照测试 |
 | --- | --- | --- |
-| 更新到一半溢出，原来的数据还在吗 | [assignment](../src/binder.cpp#L86) 和 [rewrite](../src/storage.cpp#L153) | [mutation_test](../tests/engine_tests.cpp#L79) |
+| 更新到一半溢出，原来的数据还在吗 | [assignment](../src/binder.cpp#L86) 和 [rewrite](../src/storage.cpp#L159) | [mutation_test](../tests/engine_tests.cpp#L79) |
 | 打开索引或换连接算法后会少行吗 | [plan_sources](../src/planner.cpp#L101) | [index_test](../tests/engine_tests.cpp#L103) |
 | 重复键跨越多个叶页时能找全吗 | [search](../src/btree.cpp#L69) | [tree_and_cache_test](../tests/engine_tests.cpp#L140) |
 | 老版本的文件怎么读 | [record::decode](../src/record.cpp#L81) | [legacy_test](../tests/engine_tests.cpp#L159) |

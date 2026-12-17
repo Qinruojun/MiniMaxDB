@@ -47,3 +47,36 @@ grep -q 'BufferPool hits=' "$db/optimized"
 grep -q 'NestedLoopJoin' "$db/baseline"
 diff -u <(sed '/^Plan:/d; /^BufferPool /d' "$db/optimized") <(sed '/^Plan:/d' "$db/baseline")
 grep -q '^(2 rows)' "$db/optimized"
+
+"$binary" --ast -c "BEGIN; COMMIT; ROLLBACK;" > "$db/tx-ast"
+grep -q 'ROLLBACK' "$db/tx-ast"
+if "$binary" --db "$db" -c "BEGIN; DELETE FROM student;" 2> "$db/unfinished"; then
+    exit 1
+fi
+grep -q 'unfinished transaction' "$db/unfinished"
+"$binary" --db "$db" -c "BEGIN; DELETE FROM student; ROLLBACK; SELECT * FROM student;" > "$db/rollback"
+grep -q '^(4 rows)' "$db/rollback"
+
+# Independent CLI processes must serialize each read-modify-write.
+"$binary" --db "$db" -c "CREATE TABLE counter (n INT); INSERT INTO counter VALUES (0);"
+pids=()
+for i in 1 2 3 4; do
+    "$binary" --db "$db" -c "UPDATE counter SET n=n+1; UPDATE counter SET n=n+1;" &
+    pids+=("$!")
+done
+for pid in "${pids[@]}"; do
+    wait "$pid"
+done
+"$binary" --db "$db" -c "SELECT n FROM counter;" > "$db/count"
+grep -qx '8' "$db/count"
+
+"$binary" --db "$db" < "$examples/transactions.sql" > "$db/transfer"
+"$binary" --db "$db" -c "SELECT * FROM wallet; SELECT * FROM savings;" > "$db/balances"
+diff -u - "$db/balances" <<'EXPECTED'
+balance
+90
+(1 rows)
+balance
+30
+(1 rows)
+EXPECTED

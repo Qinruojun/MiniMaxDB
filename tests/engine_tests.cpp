@@ -1,6 +1,6 @@
 #include "engine.h"
 
-#include <cstdlib>
+#include <random>
 #include <iostream>
 #include <stdexcept>
 
@@ -203,10 +203,20 @@ void error_test(const fs::path& dir) {
 }
 }  // namespace
 
+static fs::path make_test_directory() {
+    const auto root = fs::temp_directory_path();
+    std::random_device random;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        auto path = root / ("minimaxdb-tests-" + std::to_string(random()));
+        if (fs::create_directory(path)) return path;
+    }
+    throw std::runtime_error("could not create a unique test directory");
+}
+
 int main() {
-    char dir[] = "/tmp/minimaxdb-tests-XXXXXX";
-    if (!mkdtemp(dir)) return 1;
+    fs::path dir;
     try {
+        dir = make_test_directory();
         storage_test(dir);
         query_test(dir);
         error_test(dir);

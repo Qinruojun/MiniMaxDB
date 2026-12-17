@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
@@ -60,6 +61,9 @@ using Update = std::function<void(Row&)>;
 class Storage {
 public:
     explicit Storage(std::filesystem::path directory, size_t capacity = 64);
+    // 自动提交只按需复制访问到的表。调用方在整个语句期间持有数据库锁。
+    void copy_from(std::filesystem::path source) { source_ = std::move(source); }
+    const std::set<std::string>& writes() const { return writes_; }
     void create(std::string table, Schema schema) const;
     TableInfo info(const std::string& table) const;
     Schema describe(const std::string& table) const { return info(table).schema; }
@@ -75,6 +79,8 @@ private:
     void invalidate_indexes(const std::string& table, const TableInfo& info) const;
     void build_index(const std::string& table, const IndexDef& index) const;
     std::filesystem::path directory_;
+    std::filesystem::path source_;
+    mutable std::set<std::string> writes_;
     std::shared_ptr<BufferPool> pool_;
 };
 }  // namespace minimax

@@ -1,8 +1,8 @@
-# MiniMaxDB v0.5
+# MiniMaxDB v0.7
 
-[中文代码阅读指引](docs/reading-guide.md) · [架构与磁盘格式](docs/design.md) · [验证记录](docs/testing.md)
+[双会话事务实验](docs/transactions.md) · [中文代码阅读指引](docs/reading-guide.md) · [架构与磁盘格式](docs/design.md) · [验证记录](docs/testing.md)
 
-一个用 C++17 编写的单进程关系数据库原型。从 SQL 语法树到磁盘页，可以沿着一条查询读完存储和执行代码。
+一个用 C++17 编写的教学型关系数据库，支持多会话事务、表级快照隔离和 WAL 崩溃恢复。从 SQL 语法树到磁盘页，可以沿着一条查询读完存储和执行代码。
 
 ## 从源码运行
 
@@ -55,6 +55,18 @@ Alice | Systems | 85
 ./build/minimaxdb --ast < examples/query.sql
 ```
 
+## 事务与并发
+
+```bash
+db=$(mktemp -d)
+./build/minimaxdb --db "$db" < examples/transactions.sql
+./build/minimaxdb --db "$db" -c 'SELECT * FROM wallet; SELECT * FROM savings;'
+```
+
+第一次转账回滚，第二次提交。最后两个余额分别为 90 和 30。按[双会话实验](docs/transactions.md)打开两个终端，可以观察快照、写冲突和重新读取已提交数据的过程。
+
+默认每条语句自动提交。用 `BEGIN;` 开启事务后，提示符变为 `minimax*>`。事务中报错请执行 `ROLLBACK;`，提交时遇到写冲突则已经自动回滚。退出会丢弃未提交的改动，脚本或 `-c` 带未结束事务退出时返回非零状态。
+
 ## 比较查询计划
 
 完成上面的建表脚本后，在相同目录运行一次 changes.sql。它会更新 Bob、删除一条选课记录，并给成绩列创建索引。
@@ -71,6 +83,7 @@ Alice | Systems | 85
 
 | 操作 | 支持范围 |
 | --- | --- |
+| 事务 | `BEGIN`、`COMMIT`、`ROLLBACK`，均可带 `TRANSACTION`，覆盖建表、建索引和数据读写 |
 | 建表 | `INT` 为有符号 32 位整数，`VARCHAR(n)` 的 n 为字节上限。所有列都要写入非空值，允许空字符串 |
 | 插入 | 每条 `INSERT INTO t VALUES (...)` 按建表顺序写一行，可在脚本中连续写多条 |
 | 更新 | `UPDATE t SET n=n+1, label='new' WHERE id=1`，支持字面量、列引用及单次整数加减，多列赋值都读取原行 |
@@ -83,7 +96,9 @@ Alice | Systems | 85
 
 标识符使用英文字母、数字和下划线，首字符为字母或下划线，最多 63 字节，统一转小写。排序键使用原表列名或表别名限定的列名。语法树可表示的 SQL 范围比执行器更广。
 
-同一目录由一个数据库实例独占。v0.5 可读取 v0.1 表，写入新格式后请继续使用新版本。UPDATE 和 DELETE 会整表重写，索引采用批量构建，数据修改后的首次索引访问会重建。查询结果、排序输入、连接右表和建索引时的键值列表需要能放入内存。事务、崩溃恢复、并发写入和 NULL 语义留待扩展。脚本先整体解析，再顺序执行。某条语句执行失败时，前面已成功的写入会保留。
+多个 v0.7 会话可以打开同一目录。旧版表可直接读取，避免和旧版程序混写。备份时保留隐藏目录 `.minimax`。脚本整体解析后顺序执行，执行失败前已经提交的事务仍保留。
+
+显式事务在 BEGIN 时复制所有表，同表并发写入时先提交者成功。自动提交语句串行执行。WAL 使用整表镜像，查询结果、排序输入、连接右表、索引构建及日志需要足够内存。暂不支持行级版本、可串行化隔离及 NULL 语义。
 
 ## 代码导航
 
@@ -91,6 +106,8 @@ Alice | Systems | 85
 | --- | --- |
 | [main.cpp](src/main.cpp) | 交互输入、脚本模式、命令选项和结果展示 |
 | [engine.cpp](src/engine.cpp) | 解析 SQL、分派语句、组装查询结果 |
+| [transaction.cpp](src/transaction.cpp) | 事务生命周期、快照、写冲突检测和缓存更新 |
+| [wal.cpp](src/wal.cpp) | 文件锁、日志发布和重放 |
 | [binder.cpp](src/binder.cpp) | 名称和类型检查、条件与赋值表达式 |
 | [planner.cpp](src/planner.cpp) | 谓词下推、索引范围、连接算法选择 |
 | [operators.cpp](src/operators.cpp) | TableScan、Filter、Project、NestedLoopJoin、HashJoin、Sort |
