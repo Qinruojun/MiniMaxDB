@@ -1,8 +1,10 @@
 # MiniMaxDB v0.8
 
-[双会话事务实验](docs/transactions.md) · [中文代码阅读指引](docs/reading-guide.md) · [架构与磁盘格式](docs/design.md) · [验证记录](docs/testing.md)
+[中文代码阅读指引](docs/reading-guide.md) · [双会话事务实验](docs/transactions.md) · [架构与磁盘格式](docs/design.md) · [验证记录](docs/testing.md)
 
 一个用 C++17 编写的教学型关系数据库，支持多会话事务、分组统计、外连接、快照隔离和行级写冲突检测。从 SQL 语法树到磁盘页，可以沿着一条查询读完存储和执行代码。
+
+第一次读源码，建议从[追踪 Alice 这一行](docs/reading-guide.md)开始。跟着一条 SELECT 看数据怎样被筛选、排序、投影，再用一次回滚验证为什么重新打开数据库后分数没有变化。
 
 ## 从源码运行
 

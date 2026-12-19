@@ -1,12 +1,83 @@
 # MiniMaxDB v0.8 代码阅读指引
 
-第一次读，先追踪一行数据。打开 [查询脚本](../examples/trace.sql)、[engine.cpp](../src/engine.cpp#L190) 和 [operators.cpp](../src/operators.cpp#L91)，在仓库根目录的 Linux 或 WSL 终端运行下面的命令。首次构建参见 [README](../README.md)。
+## 第一次读，先弄懂 Alice 这一行
+
+先用一条只涉及单表的 SQL，把命令行、执行器和存储连起来。读完这节，可以直接进入下面的双表查询，也可以按兴趣跳到页格式、事务或聚合。
+
+在仓库根目录打开 Linux 或 WSL 的 Bash。Windows 用户可以先在项目目录的 PowerShell 里输入 `wsl.exe -d Ubuntu-22.04`，再执行下面的命令。首次编译见 [README](../README.md#从源码运行)。这里创建独立的临时数据库，不会改动你的 `data/`。
+
+```bash
+demo=$(mktemp -d)
+bin=./build/minimaxdb
+"$bin" --db "$demo" < examples/setup.sql
+sql='SELECT name FROM student WHERE score >= 80 ORDER BY score DESC;'
+"$bin" --ast -c "$sql"
+"$bin" --db "$demo" --plan -c "$sql"
+```
+
+先看最后一次输出。表里有四个人，结果只有两人，而且成绩这一列没有显示。
+
+```text
+Plan: TableScan(student) -> Filter -> Sort -> Project
+name
+Chen
+Alice
+(2 rows)
+```
+
+### 打开哪些文件
+
+在 VS Code 里用 `Ctrl+P` 打开文件，用 `Ctrl+G` 跳到行号。第一遍只看下表中的位置。可以暂时跳过 `build/_deps/` 里的第三方解析器源码。
+
+| 顺序 | 在哪里停下 | 需要看懂的事 |
+| --- | --- | --- |
+| 1 | [main.cpp · submit](../src/main.cpp#L61) | `--ast` 打印语法树后返回。正常执行时，SQL 字符串交给 `engine->execute(sql)` |
+| 2 | [engine.cpp · Engine::execute](../src/engine.cpp#L274) | [parse](../src/engine.cpp#L16) 调用 Hyrise 生成语法树。这条语句的类型是 `kStmtSelect`，经 [execute_one](../src/engine.cpp#L261) 进入查询 |
+| 3 | [engine.cpp · query](../src/engine.cpp#L190) | `fields` 按顺序记录 id、name、score。`indexes` 是 `[1]`，排序使用下标 2，方向为降序 |
+| 4 | [planner.cpp · plan_sources](../src/planner.cpp#L104) | 此时还没建索引，先生成 TableScan，再接 Filter。回到 query 后依次加上 Sort、Project |
+| 5 | [operators.cpp · Filter::next](../src/operators.cpp#L16) | 观察 `source_->next(row)` 取来的完整行和 `test_(row)` 的真假。想知道具体从哪个页读，跟进 [Cursor::next](../src/storage.cpp#L293) |
+| 6 | [engine.cpp · 结果循环](../src/engine.cpp#L253) | 第一次拿到的是 `["Chen"]`，第二次是 `["Alice"]`。最后由 [print_result](../src/main.cpp#L11) 打印 |
+
+### 一行数据如何通过四个算子
+
+| 阶段 | 行的内容或顺序 | 为什么 |
+| --- | --- | --- |
+| TableScan | Alice、Bob、Chen、Dora | 每次读出一整行，第一行是 `[1, "Alice", 85]` |
+| Filter | Alice、Chen | 读取下标 2，55 和 72 都小于 80 |
+| Sort | Chen、Alice | 完整行里仍有 score，可以比较 92 和 85 |
+| Project | `["Chen"]`、`["Alice"]` | 只保留下标 1，丢掉 id 和 score |
+
+**调试时留意调用方向。** 执行计划按数据流向从左往右读。代码里，下游会调用上游的 `next()` 请求一行。本例中 [Sort 的构造函数](../src/operators.cpp#L125) 会提前读完 Filter 的输出。想看 Bob 如何被过滤，请在 Filter 里打断点。如果只停在最后的结果循环，排序早已完成。
+
+**动手验证。** 保持刚才的 Bash 窗口打开。先预测输出行数，再运行下面两条语句。
+
+```bash
+"$bin" --db "$demo" --plan -c 'SELECT name, score FROM student WHERE score >= 80 ORDER BY score DESC;'
+"$bin" --db "$demo" --plan -c 'SELECT name FROM student WHERE score >= 80 LIMIT 1;'
+```
+
+第一条显示 Chen 的 92 和 Alice 的 85。第二条在这份初始数据和全表扫描计划下会返回 Alice。去掉 ORDER BY 后，LIMIT 取的是执行器交付的第一行。要保证拿到最高分，需明确指定降序排序。
+
+### 再追踪一次写入
+
+```bash
+"$bin" --db "$demo" -c 'BEGIN; UPDATE student SET score=score+1 WHERE id=1; SELECT score FROM student WHERE id=1; ROLLBACK;'
+"$bin" --db "$demo" -c 'SELECT score FROM student WHERE id=1;'
+```
+
+事务内看到 86，新进程看到 85。跟读 [begin](../src/transaction.cpp#L88) → [update_rows](../src/engine.cpp#L129) → [Storage::rewrite](../src/storage.cpp#L187) → [rollback](../src/transaction.cpp#L94)。留意事务工作区和正式目录的路径。回滚只需丢弃私有版本，原始表仍保存 85。
+
+把 ROLLBACK 换成 COMMIT 之前，先找出 [prepare_table](../src/mvcc.cpp#L167) 检查行版本的位置，以及 [wal::commit](../src/wal.cpp#L278) 发布日志的位置。后面的转账实验会检验这两步。
+
+## 进阶路线 · 双表查询、存储与事务
+
+接下来的演示单独建库，和上面的 `$demo` 相互独立。打开 [查询脚本](../examples/trace.sql)、[engine.cpp](../src/engine.cpp#L190) 和 [operators.cpp](../src/operators.cpp#L91)，运行下面的命令。
 
 ```bash
 bash examples/walkthrough.sh
 ```
 
-脚本使用临时数据库，退出后自动清理。它先把 Bob 改为 Bob Lee，成绩由 55 改为 65，删除 Alice 的 Systems 选课记录，再为成绩创建索引。最后两次执行的连接查询完全相同。
+脚本使用临时数据库，退出后自动清理。它先把 Bob 改为 Bob Lee，成绩由 55 改为 65，删除 Alice 的 Systems 选课记录，再为成绩创建索引。脚本第 3、4 步使用同一条连接查询，对比关闭和开启优化的结果。
 
 ```sql
 SELECT s.name, e.course, s.score
@@ -139,9 +210,17 @@ q='SELECT name FROM student WHERE score=86; SELECT name FROM student WHERE score
 
 ## 60–75 分钟 · 为什么 Dora 的选课数是 0
 
-在一个新数据库依次运行 [setup.sql](../examples/setup.sql) 和 [reports.sql](../examples/reports.sql)。第三条查询的关键路径为 `LeftJoin → GroupAggregate → Sort → Project`。
+用 [setup.sql](../examples/setup.sql) 初始化新库，再运行 [reports.sql](../examples/reports.sql)。
 
-1. 在 [NestedLoopJoin](../src/operators.cpp#L52) 的 `unmatched_` 分支停下。Dora 没有匹配的选课，右侧两列补 NULL。试着把 ON 条件移到 WHERE，思考为什么可能少一行。
+```bash
+reports=$(mktemp -d)
+./build/minimaxdb --db "$reports" < examples/setup.sql
+./build/minimaxdb --db "$reports" --plan < examples/reports.sql
+```
+
+第三条查询的关键路径为 `LeftJoin → GroupAggregate → Sort → Project`。
+
+1. 在 [NestedLoopJoin](../src/operators.cpp#L52) 的 `unmatched_` 分支停下。Dora 没有匹配的选课，右侧两列补 NULL。分别把 `AND e.course='Systems'` 加在 ON 条件末尾、把 `WHERE e.course='Systems'` 放在 GROUP BY 前，观察哪一种写法会保留没有选这门课的学生。
 2. [Grouping::bind](../src/aggregate.cpp#L84) 给组键和聚合函数分配位置。第三条语句的内部行依次保存学号、姓名和计数。输出只取后两列。
 3. [GroupAggregate](../src/aggregate.cpp#L43) 从输入逐行更新每个组的 State。把 `COUNT(e.course)` 改为 `COUNT(*)` 再运行一次。Dora 的结果从 0 变为 1，因为连接已经输出了补空的一行。
 4. 第二条查询中 `HAVING COUNT(*) >= 1` 用到的计数没有出现在 SELECT 中。观察 [Grouping::apply](../src/aggregate.cpp#L137) 如何先过滤分组，再排序和投影。
@@ -156,4 +235,14 @@ q='SELECT name FROM student WHERE score=86; SELECT name FROM student WHERE score
 | 重复键跨越多个叶页时能找全吗 | [search](../src/btree.cpp#L69) | [tree_and_cache_test](../tests/engine_tests.cpp#L189) |
 | 老版本的文件怎么读 | [record::decode](../src/record.cpp#L81) | [legacy_test](../tests/engine_tests.cpp#L208) |
 
-需要逐行调试时用 `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug` 和 `cmake --build build-debug -j 4`。将调试程序设为 `build-debug/minimaxdb`，工作目录设为仓库根目录，参数中的 `--db` 使用上面 `echo "$db"` 打印的目录。最短的断点路线是 `query → plan_sources → BPlusTree::search → Cursor::next → record::decode`。
+需要逐行调试时用 `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug` 和 `cmake --build build-debug -j 4`。将调试程序设为 `build-debug/minimaxdb`，工作目录设为仓库根目录，参数中的 `--db` 使用 `echo "$db"` 打印的目录。复现上面 86 分的索引查询时，建议的断点路线是 `query → plan_sources → BPlusTree::search → Cursor::next → record::decode`。
+
+## 自测 · 能否独立说明这三个结果
+
+| 先预测 | 到哪里验证 | 核对答案 |
+| --- | --- | --- |
+| 查询一张空表的未知列会报错吗？ | [resolve](../src/binder.cpp#L22) 和 [错误测试](../tests/engine_tests.cpp#L228) | 会。绑定列名时就能发现错误，无须先读出一行 |
+| 同一行先被改动再被改回，旧事务能直接覆盖吗？ | [merge](../src/mvcc.cpp#L123) 和 [事务测试](../tests/transaction_tests.cpp) | 不能。值相同，旧行版本号已经失效 |
+| 没选课的学生用 `COUNT(*)` 和 `COUNT(e.course)` 各得多少？ | [聚合测试](../tests/engine_tests.cpp#L79) | 分别为 1 和 0。前者计入补空行，后者跳过 NULL |
+
+完成一次自己的修改后，在仓库根目录运行 `cmake --build build -j 4` 和 `ctest --test-dir build --output-on-failure`。三个测试组分别覆盖事务、引擎和命令行。
