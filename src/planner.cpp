@@ -22,7 +22,10 @@ void conjuncts(const Expr* expr, Terms& output) {
 int sources(const Fields& fields, size_t split, const Expr* expr) {
     if (!expr) return 0;
     if (expr->type == kExprColumnRef) return resolve(fields, *expr) < split ? 1 : 2;
-    return sources(fields, split, expr->expr) | sources(fields, split, expr->expr2);
+    int sides = sources(fields, split, expr->expr) | sources(fields, split, expr->expr2);
+    if (expr->exprList)
+        for (auto* item : *expr->exprList) sides |= sources(fields, split, item);
+    return sides;
 }
 
 std::optional<std::pair<size_t, size_t>> join_keys(const Fields& fields, size_t split,
@@ -110,7 +113,8 @@ Plan plan_sources(const Storage& storage, const hsql::SelectStatement& stmt, con
         for (auto* term : terms) {
             const int side = optimize ? sources(fields, split, term) : 0;
             if (side == 1) left_terms.push_back(term);
-            else if (side == 2) right_terms.push_back(term);
+            // 外连接的右侧过滤必须在补 NULL 后执行。
+            else if (side == 2 && join->type != kJoinLeft) right_terms.push_back(term);
             else remaining.push_back(term);
         }
     }
@@ -123,7 +127,10 @@ Plan plan_sources(const Storage& storage, const hsql::SelectStatement& stmt, con
         description = "[" + description + "] + [";
         auto right = scan_input(storage, join->right->name, right_fields, right_terms, description);
         auto keys = optimize ? join_keys(fields, split, join->condition) : std::nullopt;
-        if (keys) {
+        if (join->type == kJoinLeft) {
+            description += "] -> LeftJoin";
+            input = left_join(std::move(input), std::move(right), right_fields.size(), std::move(condition));
+        } else if (keys) {
             description += "] -> HashJoin";
             input = hash_join(std::move(input), std::move(right), keys->first, keys->second,
                               std::move(condition));

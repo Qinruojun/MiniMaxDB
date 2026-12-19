@@ -34,6 +34,34 @@ Alice | Systems | 85
 (3 rows)
 EXPECTED
 
+"$binary" --db "$db" < "$examples/reports.sql" > "$db/reports"
+"$binary" --db "$db" --no-opt < "$examples/reports.sql" > "$db/reports-baseline"
+diff -u "$db/reports" "$db/reports-baseline"
+diff -u - "$db/reports" <<'EXPECTED'
+course | students | lowest | highest | total_score | mean_score
+Algorithms | 1 | 92 | 92 | 92 | 92
+Systems | 1 | 85 | 85 | 85 | 85
+Databases | 2 | 55 | 85 | 140 | 70
+(3 rows)
+course | mean_score
+Algorithms | 92
+Systems | 85
+(2 rows)
+name | courses
+Alice | 2
+Bob | 1
+Chen | 1
+Dora | 0
+(4 rows)
+name
+Dora
+(1 rows)
+course
+Databases
+Systems
+(2 rows)
+EXPECTED
+
 if "$binary" --db "$db" -c "SELECT missing FROM student" 2> "$db/error.txt"; then
     exit 1
 fi

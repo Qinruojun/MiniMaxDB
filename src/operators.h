@@ -22,6 +22,7 @@ Plan table_scan(Cursor cursor);
 Plan filter(Plan source, Predicate predicate);
 Plan project(Plan source, std::vector<size_t> indexes);
 Plan nested_loop_join(Plan left, Plan right, Predicate condition);
+Plan left_join(Plan left, Plan right, size_t width, Predicate condition);
 Plan hash_join(Plan left, Plan right, size_t left_key, size_t right_key, Predicate condition);
 Plan sort_rows(Plan source, std::vector<SortKey> keys);
 }  // namespace minimax

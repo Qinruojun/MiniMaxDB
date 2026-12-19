@@ -47,7 +47,7 @@ bool append(Page& page, const Schema& schema, const Row& row) {
     size_t bytes = 0;
     for (size_t i = 0; i < row.size(); ++i) {
         const auto& col = schema[i];
-        if (col.is_int() != std::holds_alternative<int32_t>(row[i]))
+        if (col.is_int() ? !std::holds_alternative<int32_t>(row[i]) : !std::holds_alternative<std::string>(row[i]))
             throw Error("type mismatch for " + col.name);
         if (col.is_int()) bytes += 4;
         else {

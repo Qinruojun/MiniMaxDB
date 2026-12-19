@@ -1,6 +1,6 @@
 # 验证记录与演示流程
 
-v0.7 验证环境为 Windows 的 WSL Ubuntu 22.04，GCC 11.4.0，CMake 3.22.1，C++17，Release 构建。CTest 的 transactions、engine、cli 三组测试均已通过。另在 Debug 构建开启 AddressSanitizer 和 UndefinedBehaviorSanitizer 运行三组测试。
+v0.8 验证环境为 Windows 的 WSL Ubuntu 22.04，GCC 11.4.0，CMake 3.22.1，C++17，Release 构建。CTest 的 transactions、engine、cli 三组测试均已通过。另在 Debug 构建开启 AddressSanitizer 和 UndefinedBehaviorSanitizer 运行三组测试。
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -24,9 +24,12 @@ bash examples/walkthrough.sh
 | LRU | 容量 2，依次访问页 0、1、0、2、0、1，得到 2 次命中、4 次缺页、2 次淘汰 | 通过 |
 | B+ 树 | 21 万条记录批量建三级树，键 7 的 2100 条匹配跨多个叶页，负数范围返回 4200 条 | 通过 |
 | 计划选择 | 将优化查询和关闭优化后的结果逐行比较，覆盖组合条件、整数边界、字符串连接键、非等值回退、索引失效和重启 | 通过 |
+| 分组查询 | 用示例数据逐行对比五条查询的预期输出、默认计划与关闭优化的结果。覆盖空集、聚合去重、64 位求和、外连接补空、HAVING 和分页 | 通过 |
+| 元数据与写入 | 事务内查看表和索引、按列名插入、自表复制、INSERT SELECT 中途溢出后无部分写入 | 通过 |
+| 行版本 | 同表不同行更新、并发插入、删除压缩、重复值、同一行改回原值、DDL 冲突 | 通过 |
 | 事务 | 验证建表回滚、跨调用读己之写、失败状态、未提交退出、同名建表冲突和只读快照 | 通过 |
 | 并发 | 4 个线程各自使用独立会话，合计自增 40 次，结果为 140。另让 4 个命令行进程并发执行 8 次自增，结果为 8 | 通过 |
-| 故障恢复 | SIGKILL 覆盖日志发布前、发布后、第一张表安装后。余额总和均为 120，截断的已发布日志拒绝重放 | 通过 |
+| 故障恢复 | SIGKILL 覆盖日志发布前、发布后、仅替换数据文件后、第一张表安装后。余额总和均为 120，截断的已发布日志拒绝重放 | 通过 |
 | 文件异常 | 将测试表截短 1 字节，重新打开时必须报告不完整页 | 通过 |
 
 [事务测试](../tests/transaction_tests.cpp) 覆盖快照隔离、写冲突、并发增量和进程中断。详见[实验步骤](transactions.md)。[引擎测试](../tests/engine_tests.cpp) 直接调用 C++ 接口。[命令行测试](../tests/cli.sh) 调用编译出的程序，使用临时目录隔离每次运行，验证进程退出码和输出内容。

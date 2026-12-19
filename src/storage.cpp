@@ -69,6 +69,21 @@ std::string identifier(std::string name) {
     return name;
 }
 
+// 已提交文件只通过 rename 替换。文件系统不支持硬链接时退回复制。
+void pin_file(const fs::path& source, const fs::path& target) {
+    std::error_code error;
+    fs::create_hard_link(source, target, error);
+    if (error) fs::copy_file(source, target);
+}
+
+// INSERT 和 CREATE INDEX 会原地写页，先分离共享文件。整表重写天然写到新文件。
+static void detach(const fs::path& path, BufferPool& pool) {
+    if (fs::hard_link_count(path) == 1) return;
+    Replacement file(path);
+    fs::copy_file(path, file.temp);
+    file.publish(pool);
+}
+
 Storage::Storage(fs::path directory, size_t capacity)
     : directory_(std::move(directory)), pool_(std::make_shared<BufferPool>(capacity)) {
     fs::create_directories(directory_);
@@ -78,7 +93,7 @@ fs::path Storage::path_for(const std::string& table) const {
     const auto file = identifier(table) + ".tbl";
     const auto path = directory_ / file;
     if (!source_.empty() && !fs::exists(path) && fs::exists(source_ / file))
-        fs::copy_file(source_ / file, path);
+        pin_file(source_ / file, path);
     return path;
 }
 
@@ -92,6 +107,17 @@ void Storage::create(std::string table, Schema schema) const {
     finish(output);
     file.publish(*pool_);
     writes_.insert(identifier(table));
+    edits_[identifier(table)].ddl = true;
+}
+
+std::vector<std::string> Storage::tables() const {
+    std::vector<std::string> names;
+    for (const auto& entry : fs::directory_iterator(directory_)) {
+        if (entry.path().extension() == ".tbl" && entry.is_regular_file())
+            names.push_back(entry.path().stem().string());
+    }
+    std::sort(names.begin(), names.end());
+    return names;
 }
 
 TableInfo Storage::info(const std::string& table) const {
@@ -152,7 +178,9 @@ void Storage::insert(const std::string& table, const Row& row) const {
         if (!record::append(page, meta.schema, row)) throw Error("row too wide");
     }
     invalidate_indexes(table, meta);
+    detach(path, *pool_);
     pool_->write(path, number, page);
+    edits_[identifier(table)].operations.push_back({RowEdit::Insert, {}});
     writes_.insert(identifier(table));
 }
 
@@ -163,11 +191,13 @@ size_t Storage::rewrite(const std::string& table, Predicate matches, Update upda
     std::ofstream output(file.temp, std::ios::binary);
     write_page(output, header(meta));
     auto page = record::empty_page();
-    size_t changed = 0;
+    RowEdit edit{update ? RowEdit::Update : RowEdit::Delete, {}};
+    size_t ordinal = 0;
     Row row;
     while (cursor.next(row)) {
+        ++ordinal;
         if (matches(row)) {
-            ++changed;
+            edit.positions.push_back(ordinal - 1);
             if (!update) continue;  // DELETE 跳过命中行，UPDATE 写回新值。
             update(row);
         }
@@ -177,13 +207,34 @@ size_t Storage::rewrite(const std::string& table, Predicate matches, Update upda
             if (!record::append(page, meta.schema, row)) throw Error("row too wide");
         }
     }
+    const auto changed = edit.positions.size();
     if (!changed) return 0;
     if (record::count(page, meta.schema)) write_page(output, page);
     finish(output);
     invalidate_indexes(table, meta);
     file.publish(*pool_);
     writes_.insert(identifier(table));
+    edits_[identifier(table)].operations.push_back(std::move(edit));
     return changed;
+}
+
+// 提交合并时一次性生成完整的新表，保留表头和索引定义。
+void Storage::replace_rows(const std::string& name, const std::vector<Row>& rows) const {
+    const auto meta = info(name);
+    Replacement file(path_for(name));
+    std::ofstream output(file.temp, std::ios::binary);
+    write_page(output, header(meta));
+    auto page = record::empty_page();
+    for (const auto& row : rows) {
+        if (record::append(page, meta.schema, row)) continue;
+        write_page(output, page);
+        page = record::empty_page();
+        if (!record::append(page, meta.schema, row)) throw Error("row too wide");
+    }
+    if (!rows.empty()) write_page(output, page);
+    finish(output);
+    invalidate_indexes(name, meta);
+    file.publish(*pool_);
 }
 
 void Storage::build_index(const std::string& table, const IndexDef& index) const {
@@ -210,7 +261,9 @@ void Storage::create_index(const std::string& table, std::string name, const std
     meta.indexes.push_back({name, pos});
     const auto page = header(meta);
     build_index(table, meta.indexes.back());
+    detach(path_for(table), *pool_);
     pool_->write(path_for(table), 0, page);
+    edits_[identifier(table)].ddl = true;
     writes_.insert(identifier(table));
 }
 

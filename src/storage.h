@@ -7,13 +7,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <variant>
 #include <vector>
 
 namespace minimax {
-using Value = std::variant<int32_t, std::string>;
+// 后三种类型只用于查询结果，存储列仍为 INT 和 VARCHAR。
+using Value = std::variant<int32_t, std::string, int64_t, double, std::monostate>;
 using Row = std::vector<Value>;
 
 struct Column {
@@ -58,13 +60,28 @@ private:
 using Predicate = std::function<bool(const Row&)>;
 using Update = std::function<void(Row&)>;
 
+// 行号以每条语句执行前的扫描顺序为准，提交时再还原为快照中的版本号。
+struct RowEdit {
+    enum Kind { Insert, Update, Delete } kind;
+    std::vector<size_t> positions;
+};
+struct TableEdits {
+    bool ddl = false;
+    std::vector<RowEdit> operations;
+};
+
+void pin_file(const std::filesystem::path& source, const std::filesystem::path& target);
+
 class Storage {
 public:
     explicit Storage(std::filesystem::path directory, size_t capacity = 64);
     // 自动提交只按需复制访问到的表。调用方在整个语句期间持有数据库锁。
     void copy_from(std::filesystem::path source) { source_ = std::move(source); }
+    const TableEdits& edits(const std::string& name) const { return edits_.at(name); }
+    void replace_rows(const std::string& name, const std::vector<Row>& rows) const;
     const std::set<std::string>& writes() const { return writes_; }
     void create(std::string table, Schema schema) const;
+    std::vector<std::string> tables() const;
     TableInfo info(const std::string& table) const;
     Schema describe(const std::string& table) const { return info(table).schema; }
     void insert(const std::string& table, const Row& row) const;
@@ -81,6 +98,7 @@ private:
     std::filesystem::path directory_;
     std::filesystem::path source_;
     mutable std::set<std::string> writes_;
+    mutable std::map<std::string, TableEdits> edits_;
     std::shared_ptr<BufferPool> pool_;
 };
 }  // namespace minimax

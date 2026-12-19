@@ -1,6 +1,8 @@
 #include "engine.h"
 
 #include <iostream>
+#include <iomanip>
+#include <type_traits>
 #include <iterator>
 #include <optional>
 #include <unistd.h>
@@ -17,7 +19,12 @@ void print_result(const minimax::Result& result) {
     for (const auto& row : result.rows) {
         for (size_t i = 0; i < row.size(); ++i) {
             if (i) std::cout << " | ";
-            std::visit([](const auto& value) { std::cout << value; }, row[i]);
+            std::visit([](const auto& value) {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, std::monostate>) std::cout << "NULL";
+                else if constexpr (std::is_same_v<T, double>) std::cout << std::setprecision(15) << value;
+                else std::cout << value;
+            }, row[i]);
         }
         std::cout << '\n';
     }
@@ -58,6 +65,7 @@ void run(int argc, char** argv) {
             return;
         }
         const auto before = engine->stats();
+        const auto wal_before = engine->wal_bytes();
         for (const auto& result : engine->execute(sql)) {
             if (plan && !result.plan.empty()) std::cout << "Plan: " << result.plan << '\n';
             print_result(result);
@@ -66,7 +74,8 @@ void run(int argc, char** argv) {
             const auto after = engine->stats();
             std::cout << "BufferPool hits=" << after.hits - before.hits
                       << " misses=" << after.misses - before.misses
-                      << " evictions=" << after.evictions - before.evictions << '\n';
+                      << " evictions=" << after.evictions - before.evictions
+                      << " wal_bytes=" << engine->wal_bytes() - wal_before << '\n';
         }
     };
     auto batch = [&](const std::string& sql) {

@@ -23,11 +23,11 @@ private:
 
 // 调用方须持有数据库锁。没有版本记录的旧表从版本 0 开始。
 Versions recover(const std::filesystem::path& db);
-void commit(const std::filesystem::path& db, const std::filesystem::path& work,
+uint64_t commit(const std::filesystem::path& db, const std::filesystem::path& work,
             const std::set<std::string>& writes, Versions current);
 
 #ifdef MINIMAX_TESTING
-enum class Stage { BeforePublish, Published, InstalledTable };
+enum class Stage { BeforePublish, Published, InstalledData, InstalledTable };
 extern thread_local void (*on_stage)(Stage);
 #endif
 }  // namespace minimax::wal

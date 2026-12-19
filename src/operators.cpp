@@ -51,22 +51,31 @@ std::vector<Row> collect(Plan source) {
 
 class NestedLoopJoin final : public Operator {
 public:
-    NestedLoopJoin(Plan left, Plan right, Predicate condition)
+    NestedLoopJoin(Plan left, Plan right, Predicate condition, size_t outer_width = 0)
         : left_(std::move(left)), right_(collect(std::move(right))),
-          condition_(std::move(condition)), pos_(right_.size()) {}
+          condition_(std::move(condition)), pos_(right_.size()), outer_width_(outer_width) {}
 
     bool next(Row& row) override {
-        if (right_.empty()) return false;
         for (;;) {
-            // 输出一个匹配后保留右表位置，下次继续查找同一左行的其他匹配。
             if (pos_ == right_.size()) {
+                if (unmatched_) {
+                    unmatched_ = false;
+                    row = current_;
+                    row.resize(row.size() + outer_width_, std::monostate{});
+                    return true;
+                }
                 if (!left_->next(current_)) return false;
                 pos_ = 0;
+                unmatched_ = outer_width_ != 0;
+                if (right_.empty()) continue;
             }
             const auto& other = right_[pos_++];
             row = current_;
             row.insert(row.end(), other.begin(), other.end());
-            if (condition_(row)) return true;
+            if (condition_(row)) {
+                unmatched_ = false;
+                return true;
+            }
         }
     }
 private:
@@ -75,6 +84,8 @@ private:
     Predicate condition_;
     Row current_;
     size_t pos_;
+    size_t outer_width_;
+    bool unmatched_ = false;
 };
 
 class HashJoin final : public Operator {
@@ -147,6 +158,10 @@ Plan project(Plan source, std::vector<size_t> indexes) {
 
 Plan nested_loop_join(Plan left, Plan right, Predicate condition) {
     return std::make_unique<NestedLoopJoin>(std::move(left), std::move(right), std::move(condition));
+}
+
+Plan left_join(Plan left, Plan right, size_t width, Predicate condition) {
+    return std::make_unique<NestedLoopJoin>(std::move(left), std::move(right), std::move(condition), width);
 }
 
 Plan hash_join(Plan left, Plan right, size_t left_key, size_t right_key, Predicate condition) {

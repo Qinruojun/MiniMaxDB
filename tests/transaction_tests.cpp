@@ -107,6 +107,80 @@ void isolation() {
     check(value(a, "a") == 81, "zero-match UPDATE entered write set");
 }
 
+
+void row_conflicts() {
+    TestDir dir;
+    Engine a(dir.path), b(dir.path);
+    a.execute("BEGIN; CREATE TABLE t (id INT, n INT); INSERT INTO t VALUES (1,10);"
+              "INSERT INTO t VALUES (2,20); INSERT INTO t VALUES (3,30);"
+              "CREATE INDEX ix ON t (n); COMMIT");
+    auto rows = [&](Engine& e) { return e.execute("SELECT * FROM t ORDER BY id,n")[0].rows; };
+
+    a.execute("BEGIN; UPDATE t SET n=n+1 WHERE id=2");
+    b.execute("BEGIN; UPDATE t SET n=n+1 WHERE id=1; COMMIT");
+    check(rows(a) == std::vector<Row>{{1,10},{2,21},{3,30}}, "old snapshot lost");
+    a.execute("COMMIT");
+    check(rows(b) == std::vector<Row>{{1,11},{2,21},{3,30}}, "same table disjoint updates");
+    check(b.execute("SELECT id FROM t WHERE n=21")[0].rows == std::vector<Row>{{2}}, "merged index");
+
+    a.execute("BEGIN; DELETE FROM t WHERE id=1; UPDATE t SET n=n+1 WHERE id=3;"
+              "INSERT INTO t VALUES (4,40); UPDATE t SET n=n+1 WHERE id=4");
+    b.execute("BEGIN; UPDATE t SET n=22 WHERE id=2; INSERT INTO t VALUES (3,30); COMMIT");
+    a.execute("COMMIT");
+    check(rows(b) == std::vector<Row>{{2,22},{3,30},{3,31},{4,41}},
+          "merge by identity, including duplicate values");
+
+    a.execute("BEGIN; UPDATE t SET n=99 WHERE id=4");
+    b.execute("DELETE FROM t WHERE id=2");
+    a.execute("COMMIT");
+    check(rows(b) == std::vector<Row>{{3,30},{3,31},{4,99}}, "compaction changed identity");
+    a.execute("BEGIN; DELETE FROM t WHERE id=3");
+    b.execute("UPDATE t SET n=n+1 WHERE id=3; UPDATE t SET n=n-1 WHERE id=3");
+    rejects([&]{ a.execute("COMMIT"); }, "write conflict");
+    a.execute("BEGIN; UPDATE t SET n=77 WHERE id=4");
+    b.execute("DELETE FROM t WHERE id=4; INSERT INTO t VALUES (4,99)");
+    rejects([&]{ a.execute("COMMIT"); }, "write conflict");
+    a.execute("BEGIN; INSERT INTO t VALUES (5,50)");
+    b.execute("CREATE INDEX pk ON t (id)");
+    rejects([&]{ a.execute("COMMIT"); }, "write conflict");
+    a.execute("BEGIN; INSERT INTO t VALUES (5,50)");
+    b.execute("INSERT INTO t VALUES (6,60)");
+    a.execute("COMMIT");
+    check(rows(b) == std::vector<Row>{{3,30},{3,31},{4,99},{5,50},{6,60}}, "concurrent inserts");
+}
+
+void copy_and_log() {
+    TestDir dir;
+    Engine a(dir.path), b(dir.path);
+    a.execute("BEGIN; CREATE TABLE wide (id INT, payload VARCHAR(3000))");
+    const auto text = std::string(3000, 'x');
+    for (int i = 0; i < 32; ++i)
+        a.execute("INSERT INTO wide VALUES (" + std::to_string(i) + ",'" + text + "')");
+    a.execute("COMMIT");
+    const auto table = dir.path / "wide.tbl";
+    a.execute("BEGIN");
+    bool shared = false;
+    for (const auto& entry : fs::directory_iterator(dir.path / ".minimax")) {
+        if (entry.is_directory() && fs::exists(entry.path() / "wide.tbl"))
+            shared = fs::equivalent(table, entry.path() / "wide.tbl");
+    }
+    check(shared, "read snapshot copied table");
+    a.execute("INSERT INTO wide VALUES (999,'private'); CREATE INDEX ix ON wide (id)");
+    check(b.execute("SELECT id FROM wide WHERE id=999")[0].rows.empty(), "shared INSERT leaked");
+    check(b.execute("SELECT id FROM wide WHERE id=1")[0].plan.find("IndexScan") == std::string::npos,
+          "shared CREATE INDEX leaked");
+    a.execute("ROLLBACK");
+    a.execute("BEGIN; CREATE INDEX ix ON wide (id)");
+    check(b.execute("SELECT id FROM wide WHERE id=1")[0].plan.find("IndexScan") == std::string::npos,
+          "index header leaked from snapshot");
+    a.execute("ROLLBACK");
+    auto before = a.wal_bytes();
+    a.execute("UPDATE wide SET id=100 WHERE id=10");
+    auto bytes = a.wal_bytes() - before;
+    check(bytes < 2 * page_size, "WAL logged unchanged pages");
+    std::cout << "wide.tbl=" << fs::file_size(table) << " wal_bytes=" << bytes << '\n';
+}
+
 void concurrent_increment() {
     TestDir dir;
     Engine db(dir.path);
@@ -141,7 +215,8 @@ void crash(const fs::path& dir, wal::Stage stop) {
 }
 
 void recovery() {
-    for (auto stage : {wal::Stage::BeforePublish, wal::Stage::Published, wal::Stage::InstalledTable}) {
+    for (auto stage : {wal::Stage::BeforePublish, wal::Stage::Published,
+                       wal::Stage::InstalledData, wal::Stage::InstalledTable}) {
         TestDir dir;
         Engine reader(dir.path);
         setup(reader);
@@ -155,7 +230,7 @@ void recovery() {
               (committed ? 1u : 0u), "stale index after recovery");
         for (const auto& entry : fs::directory_iterator(dir.path / ".minimax")) {
             const auto name = entry.path().filename();
-            check(name == "versions" || name == "lock", "orphaned " + name.string());
+            check(name == "versions" || name == "lock" || name == "a.rows" || name == "b.rows", "orphaned " + name.string());
         }
     }
     TestDir dir;
@@ -173,6 +248,8 @@ void recovery() {
 int main() {
     try {
         isolation();
+        row_conflicts();
+        copy_and_log();
         concurrent_increment();
 #if defined(MINIMAX_TESTING) && !defined(_WIN32)
         recovery();

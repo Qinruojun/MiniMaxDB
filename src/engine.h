@@ -16,6 +16,7 @@ public:
     explicit Engine(const std::filesystem::path& directory, size_t pages = 64, bool optimize = true);
     ~Engine();
     CacheStats stats() const;
+    uint64_t wal_bytes() const { return wal_bytes_; }
     bool in_transaction() const { return transaction_ != nullptr; }
     std::vector<Result> execute(const std::string& sql);
 
@@ -32,6 +33,7 @@ private:
     wal::Versions cached_versions_;
     CacheStats past_{};
     std::unique_ptr<Transaction> transaction_;
+    uint64_t wal_bytes_ = 0;
     bool failed_ = false;
 };
 

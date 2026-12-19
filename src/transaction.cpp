@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "mvcc.h"
 
 #include <random>
 #include <stdexcept>
@@ -59,7 +60,11 @@ struct Engine::Transaction {
         // 在同一把锁下拍摄所有表，避免跨表读到不同提交时刻的数据。
         for (const auto& entry : fs::directory_iterator(db)) {
             if (entry.path().extension() == ".tbl" && entry.is_regular_file())
-                fs::copy_file(entry.path(), work.path / entry.path().filename());
+                pin_file(entry.path(), work.path / entry.path().filename());
+        }
+        for (const auto& entry : fs::directory_iterator(db / ".minimax")) {
+            if (entry.path().extension() == ".rows" && entry.is_regular_file())
+                pin_file(entry.path(), work.path / entry.path().filename());
         }
     }
 };
@@ -101,11 +106,9 @@ void Engine::commit() {
 
     wal::Lock lock(lock_file(directory_));
     auto current = wal::recover(directory_);
-    for (const auto& name : tx->view.writes()) {
-        if (current[name] != tx->snapshot[name])
-            throw std::runtime_error("write conflict on " + name + " (transaction rolled back)");
-    }
-    wal::commit(directory_, tx->work.path, tx->view.writes(), std::move(current));
+    for (const auto& name : tx->view.writes())
+        prepare_table(directory_, tx->work.path, tx->view, name, tx->snapshot[name], current[name]);
+    wal_bytes_ += wal::commit(directory_, tx->work.path, tx->view.writes(), std::move(current));
 }
 
 Result Engine::run(bool read_only, const std::function<Result(const Storage&)>& statement) {
@@ -126,8 +129,10 @@ Result Engine::run(bool read_only, const std::function<Result(const Storage&)>& 
     Storage view(work.path, pages_);
     view.copy_from(directory_);
     auto result = statement(view);
+    for (const auto& name : view.writes())
+        prepare_table(directory_, work.path, view, name, current[name], current[name]);
     past_ = add(past_, view.stats());
-    wal::commit(directory_, work.path, view.writes(), std::move(current));
+    wal_bytes_ += wal::commit(directory_, work.path, view.writes(), std::move(current));
     return result;
 }
 }  // namespace minimax

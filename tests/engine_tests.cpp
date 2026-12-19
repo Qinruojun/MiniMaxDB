@@ -76,6 +76,55 @@ void query_test(const fs::path& dir) {
               .at(0).rows == std::vector<Row>{{1,1}}, "self join");
 }
 
+void reporting_test(const fs::path& dir) {
+    Engine db(dir / "reports");
+    auto run = [&](const std::string& sql) { return db.execute(sql).at(0); };
+    auto bad = [&](const std::string& sql, const std::string& reason) {
+        rejects([&] { run(sql); }, reason);
+    };
+    db.execute("CREATE TABLE marks (tag VARCHAR(16), points INT);"
+               "CREATE TABLE summary (tag VARCHAR(16), n INT);");
+    const Value null = std::monostate{};
+    check(run("SELECT COUNT(*),SUM(points),AVG(points),MIN(tag),MAX(tag) FROM marks").rows ==
+          std::vector<Row>{{int64_t(0),null,null,null,null}}, "empty global group");
+    check(run("SELECT tag,COUNT(*) FROM marks GROUP BY tag").rows.empty(), "empty groups");
+    bad("SELECT SUM(tag) FROM marks", "INT column");
+    bad("SELECT tag FROM marks GROUP BY points", "GROUP BY");
+    bad("SELECT points FROM marks GROUP BY points HAVING MIN(tag)>0", "type mismatch");
+    bad("SELECT DISTINCT tag FROM marks ORDER BY points", "must be selected");
+    db.execute("BEGIN; INSERT INTO marks (points,tag) VALUES (2,'中文');"
+               "INSERT INTO marks VALUES ('中文',1); INSERT INTO marks VALUES ('中文',2);"
+               "INSERT INTO marks VALUES ('z',2147483647); INSERT INTO marks VALUES ('z',1); COMMIT");
+    check(run("SELECT tag, SUM(points) AS total FROM marks GROUP BY tag "
+              "HAVING AVG(points)>1.5 AND MIN(points)=1 ORDER BY total DESC").rows ==
+          std::vector<Row>{{"z",int64_t(2147483648LL)},{"中文",int64_t(5)}}, "wide sum and HAVING");
+    check(run("SELECT AVG(DISTINCT points), COUNT(DISTINCT points) FROM marks WHERE tag LIKE '中_'").rows ==
+          std::vector<Row>{{1.5,int64_t(2)}}, "distinct aggregates");
+    check(run("SELECT DISTINCT tag AS label FROM marks WHERE points BETWEEN 1 AND 2 "
+              "AND tag NOT LIKE 'z%' ORDER BY label LIMIT 1").rows ==
+          std::vector<Row>{{"中文"}}, "distinct, like and between");
+    check(run("SELECT * FROM marks LIMIT 0").rows.empty(), "limit zero");
+    check(run("SELECT tag FROM marks LIMIT 5 OFFSET 7").rows.empty(), "offset past end");
+    check(run("SELECT COUNT(*),COUNT(s.n) FROM marks m LEFT JOIN summary s ON m.tag=s.tag").rows ==
+          std::vector<Row>{{int64_t(5),int64_t(0)}}, "empty right input");
+    check(run("SELECT * FROM marks m LEFT JOIN summary s ON m.tag=s.tag WHERE NOT (s.n>2)").rows.empty(),
+          "NOT unknown stays unknown");
+    check(run("INSERT INTO summary(n,tag) SELECT COUNT(*),tag FROM marks GROUP BY tag").message ==
+          "INSERT 2", "insert select with mapping");
+    check(run("SELECT n FROM summary ORDER BY n").rows == std::vector<Row>{{2},{3}}, "insert result");
+    check(run("INSERT INTO summary SELECT * FROM summary").message == "INSERT 2", "self insert");
+    bad("INSERT INTO summary(tag,tag) VALUES ('x','z')", "duplicate column");
+    bad("INSERT INTO summary SELECT tag,SUM(points) FROM marks GROUP BY tag ORDER BY tag DESC", "out of range");
+    check(run("SELECT * FROM summary").rows.size() == 4, "partial insert on conversion error");
+    db.execute("BEGIN; CREATE TABLE temp_rows (v INT); CREATE INDEX ix ON temp_rows(v)");
+    check(run("DESCRIBE temp_rows").rows == std::vector<Row>{{"v","INT","ix"}}, "describe index");
+    check(run("SHOW TABLES").rows.size() == 3, "transactional SHOW");
+    db.execute("ROLLBACK");
+    check(run("SHOW TABLES").rows == std::vector<Row>{{"marks"},{"summary"}}, "rolled back metadata");
+    check(run("SHOW COLUMNS marks").rows == std::vector<Row>{{"tag","VARCHAR(16)",null},{"points","INT",null}},
+          "show columns");
+}
+
 void mutation_test(const fs::path& dir) {
     Engine db(dir, 2);
     db.execute("CREATE TABLE items (id INT, n INT, label VARCHAR(2000));"
@@ -196,8 +245,9 @@ void error_test(const fs::path& dir) {
     bad("INSERT INTO empty_table VALUES (-2147483649)", "out of range");
     bad("INSERT INTO empty_table VALUES ('bad')", "type mismatch");
     bad("INSERT INTO empty_table VALUES (1, 2)", "wrong number");
-    bad("SELECT DISTINCT id FROM empty_table", "expected SELECT");
-    bad("SELECT * FROM empty_table LIMIT 1", "expected SELECT");
+    check(db.execute("SELECT DISTINCT id FROM empty_table LIMIT 1")[0].rows.empty(), "empty DISTINCT");
+    bad("SELECT id, COUNT(*) FROM empty_table", "GROUP BY");
+    bad("SELECT COUNT(DISTINCT *) FROM empty_table", "COUNT");
     bad("DROP TABLE empty_table", "supported statements");
     check(db.execute("SELECT * FROM empty_table").at(0).rows.empty(), "rejected writes changed table");
 }
@@ -219,6 +269,7 @@ int main() {
         dir = make_test_directory();
         storage_test(dir);
         query_test(dir);
+        reporting_test(dir);
         error_test(dir);
         mutation_test(dir);
         index_test(dir);
